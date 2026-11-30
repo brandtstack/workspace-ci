@@ -31,7 +31,7 @@ Everything else comes from the caller's `.github/build.yml` (see *App contract*)
 | `runner` | string | `'"ubuntu-latest"'` | JSON for `runs-on` (see *Running on the self-hosted runner*) |
 | `path` | string | `'.'` | The app root: its `.github/build.yml` is the contract, and it is the image build context |
 
-For a Go app, after `make verify` the `verify` job runs **`govulncheck` (pinned `v1.9.0`) on every tracked
+For a Go app, after `make verify` the `verify` job runs **`govulncheck` (pinned `v1.10.0`) on every tracked
 `go.mod`**, with the latest patch of the contract's Go version (`check-latest`). It deliberately does not use the
 runner's cached patch: govulncheck judges the stdlib of the Go on `PATH`, and the images build
 `FROM golang:<go>-alpine`, which is always the latest patch. A reachable vulnerability (exit 3)

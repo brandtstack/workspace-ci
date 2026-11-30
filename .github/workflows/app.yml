@@ -198,7 +198,7 @@ jobs:
         if: steps.contract.outputs.go != '' && steps.vulngo.outcome == 'success'
         continue-on-error: ${{ github.event_name == 'push' }}
         env:
-          GOVULNCHECK_VERSION: v1.9.0
+          GOVULNCHECK_VERSION: v1.10.0
           ENFORCE: ${{ github.event_name != 'push' }}
         run: |
           set -euo pipefail
