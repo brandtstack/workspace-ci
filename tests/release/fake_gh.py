@@ -29,6 +29,20 @@ def notes():
     return ""
 
 
+if argv[:1] == ["api"]:
+    # The commit->PR lookup. "pulls": [answer, ...] served in order, the last repeats; "" is an empty
+    # association, "ERR" is a failed call, anything else is the PR head sha the --jq would print.
+    seq = state.get("pulls", [""])
+    n = state.get("pulls_served", 0)
+    state["pulls_served"] = n + 1
+    save()
+    ans = seq[min(n, len(seq) - 1)]
+    if ans == "ERR":
+        sys.stderr.write("HTTP 502: fake transient failure\n")
+        sys.exit(1)
+    if ans:
+        print(ans)
+    sys.exit(0)
 if argv[:1] == ["release"] and len(argv) >= 3:
     sub, tag = argv[1], argv[2]
     if sub in state.get("fail_once", []):
