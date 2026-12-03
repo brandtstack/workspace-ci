@@ -44,6 +44,7 @@ case "$1" in
     esac ;;
   exec)
     case "$*" in
+      *wget*) if [ -f "$FAKE/healthz_body" ]; then cat "$FAKE/healthz_body"; else printf 'ok\n'; fi; exit 0 ;;
       *pg_isready*) n=$(cat "$FAKE/pgpolls" 2>/dev/null || echo 0); echo $((n+1)) > "$FAKE/pgpolls"
                     [ "$n" -ge "$(cat "$FAKE/pg_after" 2>/dev/null || echo 0)" ]; exit $? ;;
     esac ;;
@@ -67,7 +68,7 @@ def run_step(name, env=None, fake=None):
         # sleep is a no-op, so the 30 s waits do not run for 30 s
         cu = os.path.join(bin_, "curl")  # the boot step's reachability probe
         with open(cu, "w") as f:
-            f.write("#!/bin/sh\nexit 0\n")
+            f.write('#!/bin/sh\nif [ -f "$FAKE/healthz_body" ]; then cat "$FAKE/healthz_body"; else printf ok; fi\nexit 0\n')
         os.chmod(cu, 0o755)
         sl = os.path.join(bin_, "sleep")
         with open(sl, "w") as f:
@@ -188,6 +189,51 @@ class BootMigrations(unittest.TestCase):
 
     def test_no_migrate_adds_nothing(self):
         self.assertNotIn("SKIP_MIGRATIONS", self.boot(SMOKE_PG="app"))
+
+
+class HealthBody(unittest.TestCase):
+    """next and spa must answer a /healthz body starting with ok, from outside and from inside; other families
+    are checked on the status alone."""
+    OUT = "Boot and smoke test"
+    IN = "Smoke test from INSIDE the container"
+
+    def probe(self, name, family, body=None):
+        env = {"SMOKE_ARGS": "", "FAMILY": family, "DOTENVX": "false", "MIGRATE": "false", "SMOKE_PG": ""}
+        p, calls, _, _ = run_step(name, env, None if body is None else {"healthz_body": body})
+        return p, calls
+
+    def test_ok_bodies_pass_for_next_and_spa(self):
+        for name in (self.OUT, self.IN):
+            for family in ("next", "spa"):
+                for body in (None, "ok", "ok\n"):
+                    p, _ = self.probe(name, family, body)
+                    self.assertEqual(p.returncode, 0, name + family + repr(body) + p.stdout + p.stderr)
+
+    def test_a_bad_body_fails_closed_and_shows_its_first_bytes(self):
+        for name in (self.OUT, self.IN):
+            for family in ("next", "spa"):
+                for body, shown in (("", "First bytes: \n"), ("<!doctype html><html>", "First bytes: <!doctype html><html>"),
+                                    ('{"ok":true}', "First bytes: ?"), ("x" * 100, "First bytes: " + "x" * 40 + "\n")):
+                    p, calls = self.probe(name, family, body)
+                    out = p.stdout + p.stderr
+                    self.assertEqual(p.returncode, 1, name + family + repr(body) + out)
+                    self.assertIn("does not start with ok", out)
+                    self.assertIn(shown, out)
+                    self.assertIn("rm -f smoke", "\n".join(calls))
+
+    def test_other_families_are_checked_on_status_alone(self):
+        for family in ("go", "custom"):
+            p, _ = self.probe(self.OUT, family, '{"status":"ok"}')
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        p, _ = self.probe(self.IN, "custom", '{"status":"ok"}')
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_a_hostile_body_cannot_start_a_runner_command(self):
+        p, _ = self.probe(self.OUT, "spa", "a\n::error::b\x1b[31m##[x")
+        out = p.stdout + p.stderr
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual([l for l in out.splitlines() if l.startswith(("::", "##["))].__len__(), 1, out)
+        self.assertNotIn("\x1b", out)
 
 
 class SmokePostgres(unittest.TestCase):

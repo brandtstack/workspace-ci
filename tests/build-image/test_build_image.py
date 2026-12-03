@@ -31,7 +31,7 @@ exit 0""",
     "npm": "exit ${FAKE_NPM_EXIT:-0}",
     "make": "exit 0",
     # read.sh downloads yq with curl when the cache is cold: pass anything that is not the smoke probe through.
-    "curl": """case "$*" in *127.0.0.1*) printf 'curl cwd=%s |%s\\n' "$PWD" "$*" >> "$FAKE_LOG"; [ -n "${FAKE_CURL_FAIL:-}" ] && exit 22; exit 0 ;; esac
+    "curl": """case "$*" in *127.0.0.1*) printf 'curl cwd=%s |%s\\n' "$PWD" "$*" >> "$FAKE_LOG"; [ -n "${FAKE_CURL_FAIL:-}" ] && exit 22; printf '%s' "${FAKE_CURL_BODY-ok}"; exit 0 ;; esac
 exec @REAL_CURL@ "$@\"""".replace("@REAL_CURL@", REAL_CURL),
 }
 
@@ -60,7 +60,7 @@ class BuildImage(unittest.TestCase):
 
     def repo(self, case, name="demo-App"):
         d = os.path.join(self.tmp, name)
-        os.makedirs(os.path.join(d, ".github"))
+        os.makedirs(os.path.join(d, ".github"), exist_ok=True)
         shutil.copy(os.path.join(CASES, case + ".yml"), os.path.join(d, ".github", "build.yml"))
         return d
 
@@ -351,6 +351,30 @@ class BuildImage(unittest.TestCase):
         self.assertEqual(len(self.calls("podman", "logs")), 1)
         self.assertIn("container log line", r.stdout + r.stderr)
         self.assertEqual(len(self.calls("podman", "rm")), 1)
+
+    def test_spa_and_next_need_an_ok_body(self):
+        for case in ("ok-spa-min", "ok-next-full"):
+            for body in ("ok", "ok\n", "okay"):
+                r = self.run_bi("--no-verify", self.repo(case), env={"NPM_TOKEN": "x", "FAKE_CURL_BODY": body})
+                self.assertEqual(r.returncode, 0, case + " " + repr(body) + r.stderr)
+            for body, shown in (("", "First bytes: \n"), ("<!doctype html><title>x</title>", "First bytes: <!doctype html><title>x</title>"),
+                                ('{"status":"ok"}', "First bytes: ?"), ("Ok", "First bytes: Ok")):
+                r = self.run_bi("--no-verify", self.repo(case), env={"NPM_TOKEN": "x", "FAKE_CURL_BODY": body})
+                self.assertEqual(r.returncode, 1, case + " " + repr(body))
+                self.assertIn("does not start with ok", r.stderr)
+                self.assertIn(shown.split("\n")[0], r.stderr)
+                self.assertIn("container log line", r.stderr)
+
+    def test_other_families_are_checked_on_status_alone(self):
+        for case in ("ok-custom", "ok-go-subdir"):
+            r = self.run_bi("--no-verify", self.repo(case), env={"FAKE_CURL_BODY": '{"status":"ok"}'})
+            self.assertEqual(r.returncode, 0, case + r.stderr)
+
+    def test_a_hostile_body_is_printed_inert(self):
+        r = self.run_bi("--no-verify", self.repo("ok-spa-min"), env={"FAKE_CURL_BODY": "a\n::error::b\x1b[31m"})
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.count("\n::"), 0)
+        self.assertNotIn("\x1b", r.stderr)
 
     def test_build_failure_exits_nonzero_without_smoke(self):
         r = self.run_bi("--no-verify", self.repo("ok-spa-min"), env={"FAKE_PODMAN_BUILD_FAIL": "1"})
