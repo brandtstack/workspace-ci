@@ -613,8 +613,9 @@ jobs:
             docker run -d --name smoke -p 8080:80 --env-file "$RUNNER_TEMP/smoke.env" $SMOKE_ARGS ci-image:local
           fi
           ok=0
+          body=""
           for _ in $(seq 1 30); do
-            if curl -fsS "http://127.0.0.1:8080/healthz" >/dev/null 2>&1; then ok=1; break; fi
+            if body="$(curl -fsS "http://127.0.0.1:8080/healthz" 2>/dev/null)"; then ok=1; break; fi
             sleep 2
           done
           if [ "$ok" != 1 ]; then
@@ -623,12 +624,27 @@ jobs:
             docker rm -f smoke || true
             exit 1
           fi
+          # next and spa: a 200 alone proves nothing, an SPA fallback or a catch-all page also answers 200. The
+          # shared health route answers a body starting with `ok`, so anything else (empty, HTML) fails closed.
+          # Other families answer other bodies (a go service may reply JSON) and are checked on the status alone.
+          if [ "$FAMILY" = next ] || [ "$FAMILY" = spa ]; then
+            case "$body" in
+              ok*) ;;
+              *)
+                echo "::error::/healthz answered 200 but its body does not start with ok, so it is not the health route. First bytes: $(printf '%.40s' "$body" | LC_ALL=C tr -c '[:alnum:] ._<>!/=-' '?')"
+                docker logs smoke || true
+                docker rm -f smoke || true
+                exit 1 ;;
+            esac
+          fi
           echo "external reachability OK"
 
       # Not for go images: distroless has no shell and no wget. Their in-container check is the next step,
       # which execs the app binary itself.
       - name: Smoke test from INSIDE the container
         if: needs.verify.outputs.node != '' && needs.verify.outputs.skip-image-checks != 'true'
+        env:
+          FAMILY: ${{ needs.verify.outputs.family }}
         run: |
           set -euo pipefail
           # This is the check that catches the Next standalone $HOSTNAME bug:
@@ -637,11 +653,22 @@ jobs:
           # node:24-alpine and nginx:alpine ship busybox wget, NOT curl.
           # Uses the literal 127.0.0.1, not localhost: on Alpine, localhost can
           # resolve to ::1 and busybox wget prefers it.
-          if ! docker exec smoke wget -qO- "http://127.0.0.1:80/healthz" >/dev/null; then
+          if ! body="$(docker exec smoke wget -qO- "http://127.0.0.1:80/healthz")"; then
             echo "::error::container does not answer on 127.0.0.1 - check HOSTNAME/PORT binding"
             docker logs smoke || true
             docker rm -f smoke || true
             exit 1
+          fi
+          # Same body rule as the external check above: next and spa must answer a body starting with `ok`.
+          if [ "$FAMILY" = next ] || [ "$FAMILY" = spa ]; then
+            case "$body" in
+              ok*) ;;
+              *)
+                echo "::error::/healthz inside the container answered 200 but its body does not start with ok. First bytes: $(printf '%.40s' "$body" | LC_ALL=C tr -c '[:alnum:] ._<>!/=-' '?')"
+                docker logs smoke || true
+                docker rm -f smoke || true
+                exit 1 ;;
+            esac
           fi
           echo "internal loopback OK"
 

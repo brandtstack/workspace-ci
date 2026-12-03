@@ -124,7 +124,9 @@ release writes the Coolify settings of the toolchain: `node` gets next/spa's (po
 The image must:
 - Run as a non-root user and `EXPOSE` exactly `80` (`Config.User` and `Config.ExposedPorts` are checked).
 - Listen on port 80 on all interfaces (`PORT=80`, `HOSTNAME=0.0.0.0` for Node) and serve `GET /healthz` with 200
-  and no database call. The smoke curls it through the published port.
+  and no database call. The smoke curls it through the published port. For `family: next` and `family: spa` the body
+  must also start with `ok` (the spa shared snippet answers `ok`); an empty body, an HTML page or JSON fails the
+  smoke, which stops an SPA fallback from passing as a health route. Other families are checked on the status alone.
 - **`node`:** carry busybox `wget` (every `node:*-alpine` image does). The smoke runs
   `wget -qO- http://127.0.0.1:80/healthz` inside the container, and Coolify's check runs the same busybox `wget`.
 - **`go`:** declare an exec-form `HEALTHCHECK` (distroless has no shell, so Coolify's check is off and this is the

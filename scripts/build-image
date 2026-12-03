@@ -174,14 +174,25 @@ CID="$("${RUN[@]}")" || die "podman run failed"
 set +f
 
 ok=0
+body=""
 deadline=$((SECONDS + WAIT))
 while [ "$SECONDS" -lt "$deadline" ]; do
-  if curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then ok=1; break; fi
+  if body="$(curl -fsS "http://127.0.0.1:$PORT/healthz" 2>/dev/null)"; then ok=1; break; fi
   sleep 1
 done
 if [ "$ok" != 1 ]; then
   echo "build-image: container never answered on 127.0.0.1:$PORT/healthz within ${WAIT}s; its log:" >&2
   podman logs "$CID" >&2 || true
   exit 1
+fi
+# As app.yml: next and spa must answer a body starting with `ok`; a 200 alone can be an SPA fallback.
+if [ "$FAMILY" = next ] || [ "$FAMILY" = spa ]; then
+  case "$body" in
+    ok*) ;;
+    *)
+      echo "build-image: /healthz answered 200 but its body does not start with ok, so it is not the health route. First bytes: $(printf '%.40s' "$body" | LC_ALL=C tr -c '[:alnum:] ._<>!/=-' '?')" >&2
+      podman logs "$CID" >&2 || true
+      exit 1 ;;
+  esac
 fi
 echo "built and smoked $TAG (127.0.0.1:$PORT/healthz OK)"
