@@ -249,8 +249,24 @@ jobs:
           set -euo pipefail
           # The image was built and smoke-tested on the BRANCH, whose SHA the
           # squash merge discarded. Recover it via the commit->PR association.
-          head=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
-                   --jq '.[0].head.sha // empty')
+          # GitHub links a merge commit to its PR late, sometimes minutes late (an incident can stretch it
+          # further), so an empty answer is retried before it is believed. Bounded: 10 tries, 30 s apart, so
+          # a genuine direct push (which never gets a PR) fails after about 4.5 minutes, not at once.
+          tries="${PR_LOOKUP_TRIES:-10}"
+          pause="${PR_LOOKUP_SLEEP:-30}"
+          head=""
+          for try in $(seq 1 "$tries"); do
+            # timeout 60: a hung call counts as a failed try (exit 124), so the wait stays bounded in time too.
+            if head=$(timeout 60 gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+                        --jq '.[0].head.sha // empty'); then
+              [ -n "$head" ] && break
+              echo "attempt ${try}/${tries}: no PR is linked to ${GITHUB_SHA} yet"
+            else
+              head=""
+              echo "attempt ${try}/${tries}: the commit->PR lookup failed"
+            fi
+            if [ "$try" -lt "$tries" ]; then sleep "$pause"; fi
+          done
           if [ -z "$head" ]; then
             echo "::error::no PR is associated with ${GITHUB_SHA}."
             echo "::error::A direct push to main has no tested image to promote."

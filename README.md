@@ -392,6 +392,9 @@ SHA via the commit→PR association (squash discards the branch SHA) and
 promotes that exact manifest with `docker buildx imagetools create` — a
 registry-side copy. What ships is bit-for-bit what was smoke-tested.
 
+GitHub can link a merge commit to its PR late, so an empty lookup is retried (10 tries, 30 s apart, about 4.5
+minutes) before the release fails. A genuine direct push to main therefore fails after that wait, not at once.
+
 The git tag goes last so a tag never exists without the image it names.
 
 ⚠️ Tags pushed with `GITHUB_TOKEN` do **not** trigger further workflows

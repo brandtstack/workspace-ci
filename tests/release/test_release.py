@@ -128,12 +128,13 @@ def git_repo(base, tag=None, newer=None, body=None):
     return repo, sha
 
 
-def run(port, name, *, env=None, releases=None, fail=None, fail_once=None, script=None, tag=None, newer=None, body=None):
+def run(port, name, *, env=None, pulls=None, releases=None, fail=None, fail_once=None, script=None, tag=None, newer=None, body=None):
     Stub.script, Stub.polls, Stub.app, Stub.patches = dict(script or {}), 0, {}, []
     base = tempfile.mkdtemp()
     try:
         state = os.path.join(base, "gh-state.json")
-        json.dump({"releases": releases or {}, "fail": fail or [], "fail_once": fail_once or [], "calls": []}, open(state, "w"))
+        json.dump({"releases": releases or {}, "fail": fail or [], "fail_once": fail_once or [], "calls": [],
+                   **({"pulls": pulls} if pulls is not None else {})}, open(state, "w"))
         bindir = os.path.join(base, "bin")
         os.makedirs(bindir)
         shutil.copy(FAKE_GH, os.path.join(bindir, "gh"))
@@ -150,7 +151,7 @@ def run(port, name, *, env=None, releases=None, fail=None, fail_once=None, scrip
         out_file = os.path.join(base, "gh-output")
         open(out_file, "w").close()
         e = {"PATH": bindir + os.pathsep + os.environ["PATH"], "HOME": base, "ARGV_LOG": argv_log,
-             "FAKE_GH_STATE": state, "RUNNER_TEMP": rt, "GITHUB_OUTPUT": out_file, "GITHUB_SHA": sha,
+             "FAKE_GH_STATE": state, "RUNNER_TEMP": rt, "GITHUB_OUTPUT": out_file, "GITHUB_SHA": sha, "GITHUB_REPOSITORY": "owner/repo",
              "GH_TOKEN": FX["GH_TOKEN"], "VER": VER, "WAIT": "true", "UUID": "app-1", "DEP": "dep-1",
              "BEARER": FX["BEARER"], "CFID": FX["CFID"], "CFSEC": FX["CFSEC"],
              "POLL_INTERVAL": "0", "POLL_TIMEOUT": "5", "RETRY_SLEEP": "0"}
@@ -592,6 +593,35 @@ def rows(port):
     r = run(port, D, body=filler)
     add("version: the same long body without BREAKING CHANGE stays a minor bump",
         r["rc"] == 0 and "version=v0.1.0" in r["output"], r["out"][-300:] + r["output"])
+
+    # ---- Resolve the PR head SHA this merge came from ----
+    P = "Resolve the PR head SHA this merge came from"
+    apis = lambda r: [c for c in r["calls"] if c[:1] == ["api"]]
+    fast = {"PR_LOOKUP_SLEEP": "0"}
+    r = run(port, P, env=fast, pulls=["abc123"])
+    add("pr-head: a lookup that answers at once is not retried",
+        r["rc"] == 0 and "head=abc123" in r["output"] and len(apis(r)) == 1, r["out"] + r["output"])
+    r = run(port, P, env=fast, pulls=["", "", "", "abc123"])
+    add("pr-head: a late commit->PR link is found by a later try, each empty try logged",
+        r["rc"] == 0 and "head=abc123" in r["output"] and len(apis(r)) == 4
+        and r["out"].count("no PR is linked") == 3, r["out"] + r["output"])
+    r = run(port, P, env=fast, pulls=["ERR", "abc123"])
+    add("pr-head: a failed call is retried too", r["rc"] == 0 and "head=abc123" in r["output"] and len(apis(r)) == 2, r["out"])
+    r = run(port, P, env=fast, pulls=[""])
+    add("pr-head: never linked fails after the bound with the original error, and writes no output",
+        r["rc"] == 1 and len(apis(r)) == 10 and "A direct push to main has no tested image to promote." in r["out"]
+        and "head=" not in r["output"], r["out"] + r["output"])
+    r = run(port, P, env=fast, pulls=["HANG", "abc123"])
+    add("pr-head: a timed-out call (exit 124) counts as a failed try and is retried",
+        r["rc"] == 0 and "head=abc123" in r["output"] and "lookup failed" in r["out"], r["out"])
+    script0 = [x for x in yaml.safe_load(open(WORKFLOW))["jobs"]["release"]["steps"] if x.get("name") == P][0]["run"]
+    add("pr-head: every lookup call is wrapped in timeout 60", "timeout 60 gh api" in script0, "")
+    r = run(port, P, env=dict(fast, PR_LOOKUP_TRIES="3"), pulls=["ERR"])
+    add("pr-head: a lookup that only ever errors still fails closed",
+        r["rc"] == 1 and len(apis(r)) == 3 and "A direct push to main" in r["out"], r["out"])
+    script = [x for x in yaml.safe_load(open(WORKFLOW))["jobs"]["release"]["steps"] if x.get("name") == P][0]["run"]
+    add("pr-head: default bound is 10 tries 30 s apart",
+        "PR_LOOKUP_TRIES:-10" in script and "PR_LOOKUP_SLEEP:-30" in script, "")
 
     return checks
 
