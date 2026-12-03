@@ -37,6 +37,9 @@ if argv[:1] == ["api"]:
     state["pulls_served"] = n + 1
     save()
     ans = seq[min(n, len(seq) - 1)]
+    if ans == "HANG":
+        # What `timeout 60` leaves behind when the call hangs: exit 124, nothing printed.
+        sys.exit(124)
     if ans == "ERR":
         sys.stderr.write("HTTP 502: fake transient failure\n")
         sys.exit(1)

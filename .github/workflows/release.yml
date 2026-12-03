@@ -256,7 +256,8 @@ jobs:
           pause="${PR_LOOKUP_SLEEP:-30}"
           head=""
           for try in $(seq 1 "$tries"); do
-            if head=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+            # timeout 60: a hung call counts as a failed try (exit 124), so the wait stays bounded in time too.
+            if head=$(timeout 60 gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
                         --jq '.[0].head.sha // empty'); then
               [ -n "$head" ] && break
               echo "attempt ${try}/${tries}: no PR is linked to ${GITHUB_SHA} yet"

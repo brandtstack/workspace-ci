@@ -611,6 +611,11 @@ def rows(port):
     add("pr-head: never linked fails after the bound with the original error, and writes no output",
         r["rc"] == 1 and len(apis(r)) == 10 and "A direct push to main has no tested image to promote." in r["out"]
         and "head=" not in r["output"], r["out"] + r["output"])
+    r = run(port, P, env=fast, pulls=["HANG", "abc123"])
+    add("pr-head: a timed-out call (exit 124) counts as a failed try and is retried",
+        r["rc"] == 0 and "head=abc123" in r["output"] and "lookup failed" in r["out"], r["out"])
+    script0 = [x for x in yaml.safe_load(open(WORKFLOW))["jobs"]["release"]["steps"] if x.get("name") == P][0]["run"]
+    add("pr-head: every lookup call is wrapped in timeout 60", "timeout 60 gh api" in script0, "")
     r = run(port, P, env=dict(fast, PR_LOOKUP_TRIES="3"), pulls=["ERR"])
     add("pr-head: a lookup that only ever errors still fails closed",
         r["rc"] == 1 and len(apis(r)) == 3 and "A direct push to main" in r["out"], r["out"])
