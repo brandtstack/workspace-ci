@@ -5,7 +5,7 @@
 # BuildKit builds only the one MIGRATE selects, in parallel with `build`.
 ARG MIGRATE=false
 
-FROM node:24.22.3-alpine AS deps
+FROM node:24.23.0-alpine AS deps
 # The contract's `node:` must match this image's major version (a FROM tag cannot be an ARG and stay
 # exact-pinned), so a mismatch fails the build instead of silently using another Node.
 ARG NODE=24
@@ -23,7 +23,7 @@ RUN --mount=type=secret,id=npm_token \
     if [ -f /run/secrets/npm_token ]; then NPM_TOKEN="$(cat /run/secrets/npm_token)"; export NPM_TOKEN; fi; \
     npm ci
 
-FROM node:24.22.3-alpine AS build
+FROM node:24.23.0-alpine AS build
 ARG PRISMA=false
 ARG PUBLIC_BUILD_ENV_B64=""
 WORKDIR /app
@@ -49,7 +49,7 @@ RUN set -e; \
     npm run build
 
 # Contract `migrate: false`: an empty /opt/migrate, so start.sh skips migrations.
-FROM node:24.22.3-alpine AS migrate-false
+FROM node:24.23.0-alpine AS migrate-false
 RUN mkdir -p /opt/migrate
 
 # Contract `migrate: true`: the Prisma CLI (and dotenv, if the lockfile has it) in its own prefix, plus the
@@ -66,7 +66,7 @@ RUN mkdir -p /opt/migrate
 #   either prisma/schema.prisma or a multi-file prisma/schema/ directory (only its *.prisma files, sub-folders kept;
 #   it must hold at least one): exactly one of the two must exist. The
 #   prisma/ directory is bind-mounted for the copy only, so nothing else from it enters a layer.
-FROM node:24.22.3-alpine AS migrate-true
+FROM node:24.23.0-alpine AS migrate-true
 WORKDIR /opt/migrate
 COPY package-lock.json ./app-lock.json
 COPY --from=ws next/migrate-pin.cjs /tmp/migrate-pin.cjs
@@ -95,7 +95,7 @@ COPY prisma.config.ts /opt/migrate/prisma.config.ts
 
 FROM migrate-${MIGRATE} AS migrate-src
 
-FROM node:24.22.3-alpine AS runtime-base
+FROM node:24.23.0-alpine AS runtime-base
 WORKDIR /app
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=80 HOSTNAME=0.0.0.0
 COPY --from=build --chown=node:node /app/.next/standalone ./

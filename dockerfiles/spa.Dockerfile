@@ -1,6 +1,6 @@
 # Shared SPA image (Vite etc.), built by .github/workflows/app.yml. Contract: dockerfiles/README.md.
 # No lint, test or typecheck here: `ci / verify` gates the commit.
-FROM node:24.22.3-alpine AS build
+FROM node:24.23.0-alpine AS build
 # The contract's `node:` must match this image's major version; see next.Dockerfile.
 ARG NODE=24
 RUN got="$(node -p "process.versions.node.split('.')[0]")" \

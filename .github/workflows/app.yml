@@ -126,7 +126,7 @@ jobs:
         run: bash "$RUNNER_TEMP/ws-ci/contract/read.sh" "${APP_PATH}/.github/build.yml"
 
       # --- node toolchain: next, spa, custom with `node` ---
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.contract.outputs.node != ''
         with:
           node-version: ${{ steps.contract.outputs.node }}
@@ -154,10 +154,10 @@ jobs:
           # The Acer's toolcache holds an older patch than the golang:<go-version>-alpine images
           # build with (go1.27.1 vs 1.27.3, 2026-11-09); test on the patch that ships.
           check-latest: true
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.contract.outputs.go != ''
         with:
-          node-version: '24.22.3'
+          node-version: '24.23.0'
       - name: make verify
         if: steps.contract.outputs.go != ''
         run: make verify
@@ -287,7 +287,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.verify.outputs.node != ''
         with:
           node-version: ${{ needs.verify.outputs.node }}
@@ -312,10 +312,10 @@ jobs:
           # The Acer's toolcache holds an older patch than the golang:<go-version>-alpine images
           # build with (go1.27.1 vs 1.27.3, 2026-11-09); test on the patch that ships.
           check-latest: true
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.verify.outputs.go != ''
         with:
-          node-version: '24.22.3'
+          node-version: '24.23.0'
       - name: make verify-integration
         if: needs.verify.outputs.go != ''
         run: make verify-integration
@@ -346,7 +346,7 @@ jobs:
         with:
           persist-credentials: false
       # No npm cache: --package-lock-only installs nothing.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ needs.verify.outputs.node }}
       - name: npm audit (warn only)

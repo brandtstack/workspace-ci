@@ -54,9 +54,9 @@ jobs:
       # arguments the validator checks renovate.json only. --strict makes a config that Renovate would
       # have to auto-migrate fail the job. It does not resolve `extends` presets, so a misspelt preset
       # name still passes; it checks option names and types.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.22.3
+          node-version: 24.23.0
       - name: Renovate config
         run: npx --yes --package renovate@44.126.0 -- renovate-config-validator --strict default.json renovate.json
       # Negative fixture. A `uses:` job has no steps and no continue-on-error, so a failing app.yml call
