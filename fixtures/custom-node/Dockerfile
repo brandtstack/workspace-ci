@@ -1,6 +1,6 @@
 # Fixture for family: custom + node. Its own Dockerfile, as an app repo would have: non-root, EXPOSE 80, PORT=80,
 # an ENTRYPOINT wrapper. See dockerfiles/README.md "custom".
-FROM node:24.22.3-alpine
+FROM node:24.23.0-alpine
 # A custom Dockerfile declares this when the contract has build-args (this fixture has none).
 ARG PUBLIC_BUILD_ENV_B64=""
 WORKDIR /app
