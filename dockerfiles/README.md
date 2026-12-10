@@ -101,6 +101,8 @@ exercises both.
 
 Build args `GO` (major.minor, e.g. `1.27`), `GO_MAIN` (main package, e.g. `./cmd/x`), `GO_DIR`
 (module directory, `.` or e.g. `server`). Distroless nonroot (`65532:65532`), no shell.
+Both base images are pinned by digest, the builder as literal `golang:1.27-alpine`: a contract whose `go` is not
+1.27 fails the build at the version check. Moving Go means bumping this image with the fleet's `go` fields.
 
 The app must:
 - Listen on `PORT` (80 in the image). A listen address under any other name is not read.
