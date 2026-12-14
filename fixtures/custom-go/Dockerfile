@@ -1,12 +1,12 @@
 # Fixture for family: custom + go. Its own two-stage Dockerfile, as an app repo would have: distroless, a binary
 # with its own name (not /app), EXPOSE 80, PORT=80 and an exec-form HEALTHCHECK, which app.yml requires for custom + go.
-FROM golang:1.27-alpine AS build
+FROM golang:1.27-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS build
 WORKDIR /src
 COPY server/ .
 RUN go mod download
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/fixture ./cmd/fixture
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 COPY --from=build /out/fixture /fixture
 ENV PORT=80
 EXPOSE 80

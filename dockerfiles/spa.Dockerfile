@@ -1,6 +1,6 @@
 # Shared SPA image (Vite etc.), built by .github/workflows/app.yml. Contract: dockerfiles/README.md.
 # No lint, test or typecheck here: `ci / verify` gates the commit.
-FROM node:24.23.0-alpine AS build
+FROM node:24.24.0-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4 AS build
 # The contract's `node:` must match this image's major version; see next.Dockerfile.
 ARG NODE=24
 RUN got="$(node -p "process.versions.node.split('.')[0]")" \
@@ -28,7 +28,7 @@ RUN set -e; \
     mkdir -p nginx/entrypoint.d nginx/runtime; \
     npm run build
 
-FROM nginx:1.31.10-alpine
+FROM nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
 # Non-root: the main-context nginx.conf has no `user` directive and keeps pid and temp paths in /tmp.
 COPY --from=ws nginx/nginx.conf /etc/nginx/nginx.conf
 COPY --from=build /app/nginx.conf /etc/nginx/conf.d/default.conf
