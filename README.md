@@ -63,7 +63,9 @@ the same owner, as for the Go toolchain cached in the same volume. Offline tests
 | `review-renovate` | boolean | `false` | Also review PRs opened by `renovate[bot]` |
 
 The bounds are enforced inside the workflow, because the caller is whatever a PR's branch says. A
-value over its cap logs a line and uses the cap; a value that is not a number uses the default.
+value over its cap logs a line and uses the cap; a value that is not a number uses the default. `0`
+(or any run of zeros) for `max-tokens` or `max-diff-bytes` also logs a line and uses the default, so
+it does not switch the review off; leave the workflow uncalled for that.
 
 No secrets. The token exchange reads four **org-level Actions variables**, which are identifiers, not
 credentials: `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`,
@@ -519,3 +521,9 @@ The shared preset (`default.json`) folds `digest`, `pin` and `pinDigest` updates
 
 This repo's own `renovate.json` also parks the `postgres` docker major (`app.yml`'s integration service
 stays on 16 to match the production database's major version).
+
+`tests.yml` validates both Renovate files with an exact `renovate` version run through `npx`. A
+regex custom manager in `renovate.json` keeps that pin current, so the validator follows Renovate
+releases through the weekly group PR, which runs the new version on itself. The step does not pass
+`--ignore-scripts`: that skips re2's native build, and without re2 the validator falls back to JS
+`RegExp` and accepts lookaround patterns that Renovate rejects.

@@ -272,6 +272,12 @@ def rows(port, dead_port, tmp):
     add("static: tests job validates default.json and renovate.json, strict, exact-pinned",
         re.search(r"--package renovate@\d+\.\d+\.\d+ -- renovate-config-validator --strict default\.json renovate\.json",
                   tests_run), tests_run)
+    # renovate.json's regex manager must still find that pin, or Renovate stops bumping it silently.
+    with open(os.path.join(ROOT, "renovate.json")) as f:
+        repo_cfg = json.load(f)
+    pins = [m for c in repo_cfg.get("customManagers", []) if c.get("depNameTemplate") == "renovate"
+            for p in c["matchStrings"] for m in re.findall(p.replace("(?<", "(?P<"), tests_run)]
+    add("static: renovate.json's custom manager finds the validator pin", len(pins) == 1, pins)
     add("static: tests job sets up Node 24 for Renovate",
         any(s.get("uses", "").startswith("actions/setup-node@") and str(s.get("with", {}).get("node-version")).split(".")[0] == "24"
             for j in jobs for s in j["steps"]))
