@@ -5,7 +5,7 @@ ARG GO=1.27
 # Pinned by digest; Renovate refreshes it in the weekly group. The tag is literal, not ${GO}: one digest
 # fits one Go version, and moving Go is a by-hand fleet change (default.json). A contract asking for another GO
 # fails at the check below instead of silently building with this one.
-FROM golang:1.27-alpine@sha256:cf2fc05a29c7c40e7e14c6528ed5ca016d2b82daa1104c8004d9679589c7ed4d AS build
+FROM golang:1.27-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS build
 ARG GO
 RUN case "$(go env GOVERSION)" in "go${GO}"|"go${GO}".*) ;; \
       *) echo "go.Dockerfile builds $(go env GOVERSION), but the contract asks for go ${GO}: bump this image too" >&2; exit 1 ;; esac

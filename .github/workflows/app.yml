@@ -157,7 +157,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.contract.outputs.go != ''
         with:
-          node-version: '24.23.0'
+          node-version: '24.24.0'
       - name: make verify
         if: steps.contract.outputs.go != ''
         run: make verify
@@ -270,7 +270,7 @@ jobs:
         working-directory: ${{ inputs.path }}
     services:
       postgres:
-        image: postgres:16.16-alpine
+        image: postgres:16.16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -315,7 +315,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.verify.outputs.go != ''
         with:
-          node-version: '24.23.0'
+          node-version: '24.24.0'
       - name: make verify-integration
         if: needs.verify.outputs.go != ''
         run: make verify-integration
