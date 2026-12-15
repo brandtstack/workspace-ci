@@ -38,7 +38,7 @@
       "dependencyDashboardApproval": true
     },
     {
-      "description": "Park TypeScript 7. typescript-eslint hard-throws on any TS 7.x (its guard is `versionMajor >= 7`, not a 7.0-only check), and even its canary channel still peers `typescript >=4.8.4 <6.1.0`. There is no released 7.1 either — only daily 7.1.0-dev nightlies. Unpark when typescript-eslint#10940 lands; it is currently open, unmilestoned and labelled 'blocked by external API'.",
+      "description": "Park TypeScript 7. typescript-eslint hard-throws on any TS 7.x (its guard is `versionMajor >= 7`, not a 7.0-only check), and both its latest release (8.76.0) and its canary channel still peer `typescript >=4.8.4 <6.1.0`. TypeScript 7.1 is at release candidate (7.1.1-rc), not released. Unpark when typescript-eslint#10940 lands; it is open, unmilestoned and labelled 'accepting prs' (all checked 2026-12-15).",
       "matchPackageNames": ["typescript"],
       "allowedVersions": "<7"
     },
