@@ -457,8 +457,10 @@ So the repo page's **Latest** badge is the version Coolify confirmed. A tag-only
   merge had already pointed the app elsewhere.
 - Waiting holds the runner for the deploy's length (~70 s for a Next.js app, at most 10 min). The
   runner host has a fixed number of job slots, so each release holds one while it waits.
-- ⚠️ `finished` is Coolify's word. Whether it implies the container's healthcheck passed is **not
-  verified yet**.
+- With Coolify's health check on, `finished` means the new container passed it. Measured 2026-12-17 on
+  Coolify 4.7.10 with a check that could not pass: the deployment ended `failed`, the old container kept
+  serving, and no request failed. ⚠️ With the check off, Coolify waits only if it has registered the
+  image's own `HEALTHCHECK`; otherwise `finished` says nothing about health.
 - **Rollback (tag swap)** bypasses this workflow, so move the badge by hand:
   `gh release edit vOLD --latest`, and change its first line to `↩ rolled back to (from vNEW)`.
 - Everything stays inside the `contents: write` callers already grant. GitHub Deployments would need
