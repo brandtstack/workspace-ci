@@ -1,0 +1,4 @@
+# expect: environments.test.coolify-app: required
+family: spa
+environments:
+  test: { deploy: auto }

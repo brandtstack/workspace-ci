@@ -1,0 +1,4 @@
+# expect: environments.test.window
+family: spa
+environments:
+  test: { coolify-app: envtest0uuid0aaaa, deploy: auto, window: { days: mon-fri, from: '08:00', to: '09:00', tz: UTC } }

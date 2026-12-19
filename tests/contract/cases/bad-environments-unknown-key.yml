@@ -1,0 +1,4 @@
+# expect: environments.test.color
+family: spa
+environments:
+  test: { coolify-app: envtest0uuid0aaaa, deploy: auto, color: red }

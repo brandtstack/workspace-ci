@@ -1,0 +1,4 @@
+family: spa
+environments:
+  test: { coolify-app: envtest0uuid0aaaa, deploy: auto }
+  prod: { coolify-app: envprod0uuid0bbbb, deploy: manual }

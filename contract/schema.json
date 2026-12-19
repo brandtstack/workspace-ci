@@ -29,6 +29,17 @@
         { "type": "array", "items": { "type": "string", "pattern": "^[a-z0-9]{8,64}$" }, "minItems": 1 }
       ]
     },
+    "environments": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "enum": ["test", "prod"] },
+      "properties": {
+        "test": { "$ref": "#/$defs/environment", "properties": { "window": false } },
+        "prod": { "$ref": "#/$defs/environment" }
+      },
+      "additionalProperties": false,
+      "description": "Optional. A test and/or prod environment, each a Coolify app and a deploy mode. An auto environment is deployed by the release on merge; a manual one only on demand. Exclusive with coolify-app; not allowed with skip-image-checks. Emitted as the environments output: one-line JSON, test before prod, empty when absent."
+    },
     "smoke-args": { "type": "string", "description": "Word-split into docker run flags: no spaces inside one argument. As trusted as the repo's own CI code." },
     "go-main": { "type": "string", "minLength": 1, "description": "go only. Package go build builds. Default ./cmd/<repo name>." },
     "go-dir": { "type": "string", "minLength": 1, "description": "go only. Module root. Default '.'." },
@@ -56,7 +67,33 @@
     "skip-image-checks": { "type": "boolean", "description": "custom only, for an image that cannot boot in CI and is not deployed by Coolify. true still builds and publishes :sha-<head> and still fails a root image, but skips the port check, the boot and the health checks. Not allowed with coolify-app or any smoke key." },
     "allow-root-image": { "type": "boolean", "description": "Requires skip-image-checks: true. Lets an image that really runs as root pass the non-root check, with a warning in the log." }
   },
+  "$defs": {
+    "environment": {
+      "type": "object",
+      "required": ["coolify-app", "deploy"],
+      "additionalProperties": false,
+      "properties": {
+        "coolify-app": { "type": "string", "pattern": "^[a-z0-9]{8,64}$", "description": "One Coolify application uuid, same shape as the top-level coolify-app." },
+        "deploy": { "enum": ["auto", "manual"] },
+        "window": { "$ref": "#/$defs/window" }
+      }
+    },
+    "window": {
+      "type": "object",
+      "required": ["days", "from", "to", "tz"],
+      "additionalProperties": false,
+      "properties": {
+        "days": { "type": "string", "pattern": "^(mon|tue|wed|thu|fri|sat|sun)(-(mon|tue|wed|thu|fri|sat|sun))?$", "description": "A lower-case day or range, like sat or mon-fri." },
+        "from": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "to": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "tz": { "type": "string", "minLength": 1, "description": "A time zone name; not checked against a time zone database." }
+      },
+      "description": "prod only. A time range in which an on-demand deploy is refused unless forced."
+    }
+  },
   "allOf": [
+    { "not": { "required": ["environments", "coolify-app"] } },
+    { "not": { "required": ["environments", "skip-image-checks"] } },
     {
       "if": { "properties": { "allow-root-image": { "const": true } }, "required": ["allow-root-image"] },
       "then": { "properties": { "skip-image-checks": { "const": true } }, "required": ["skip-image-checks"] }

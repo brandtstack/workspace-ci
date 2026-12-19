@@ -326,6 +326,19 @@ and the tag pushed, so a refused or mismatched sync leaves nothing minted and a 
       CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
 ```
 
+`build.yml` may instead carry an `environments` map with a `test` and/or a `prod` entry, each with a
+`coolify-app` (one uuid) and a `deploy` of `auto` or `manual`; it is exclusive with `coolify-app`. An `auto`
+environment is deployed by the release on merge; a `manual` environment is deployed only on demand. `prod` may
+also carry a `window` (`days` like `sat` or `mon-fri`, `from` and `to` as quoted 24-hour `HH:MM`, and `tz`), a
+time range in which an on-demand deploy is refused unless forced. The reader emits the map as the
+`environments` output: one line of JSON, `test` before `prod`, empty when the key is absent.
+
+```yaml
+environments:
+  test: { coolify-app: <uuid>, deploy: auto }
+  prod: { coolify-app: <uuid>, deploy: manual, window: { days: mon-fri, from: "08:00", to: "16:00", tz: Europe/Oslo } }
+```
+
 Rolling back across a port change (an app's first contract release moved it to 80) is not a plain tag
 swap: PATCH `ports_exposes` and the health check back to the old values first.
 

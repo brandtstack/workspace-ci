@@ -1,0 +1,4 @@
+# expect: environments.prod.window.tz
+family: spa
+environments:
+  prod: { coolify-app: envprod0uuid0bbbb, deploy: manual, window: { days: mon-fri, from: '08:00', to: '09:00', tz: '' } }
