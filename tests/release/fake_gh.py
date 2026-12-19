@@ -29,6 +29,18 @@ def notes():
     return ""
 
 
+if argv[:1] == ["api"] and any("/deployments" in a for a in argv):
+    # The GitHub Deployments API (scripts/record.sh --deployments). Bodies arrive on stdin (--input -) and are
+    # kept in state["dep_calls"] as [path, body]; creating answers {"id": 4242}. "fail_deployments" makes it fail.
+    path_arg = [a for a in argv if a.startswith("repos/")][0]
+    body = json.loads(sys.stdin.read() or "{}") if "--input" in argv else {}
+    state.setdefault("dep_calls", []).append([path_arg, body])
+    save()
+    if state.get("fail_deployments"):
+        sys.stderr.write("HTTP 403: fake failure\n")
+        sys.exit(1)
+    print(json.dumps({"id": 4242} if path_arg.endswith("/deployments") else {}))
+    sys.exit(0)
 if argv[:1] == ["api"]:
     # The commit->PR lookup. "pulls": [answer, ...] served in order, the last repeats; "" is an empty
     # association, "ERR" is a failed call, anything else is the PR head sha the --jq would print.

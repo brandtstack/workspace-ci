@@ -345,19 +345,25 @@ def rows(port):
     add("Sync is gated on contract mode, guard skip == 'false', publish-image and a target",
         all(x in sy for x in ("inputs.contract", "steps.guard.outputs.skip == 'false'", "inputs.publish-image",
                               "steps.target.outputs.uuid != ''")), sy)
-    for n in ("Require the workflow's own ref", "Check out workspace-ci at its own ref", "Move workspace-ci out of the workspace", "Read the build contract"):
+    # The deploy script lives in the workspace-ci checkout, so the checkout steps also run for a non-contract caller
+    # that deploys (a coolify-app-uuid and publish-image); a tag-only caller still gets none of them.
+    for n in ("Read the build contract", "Refuse environments (not supported by this release workflow yet)"):
         add("contract-only step: %s" % n, steps[n].get("if") == "inputs.contract", str(steps[n].get("if")))
+    for n in ("Require the workflow's own ref", "Check out workspace-ci at its own ref", "Move workspace-ci out of the workspace"):
+        add("checkout step: %s runs for contract mode and for a deploying non-contract caller only" % n,
+            steps[n].get("if") == "${{ inputs.contract || (inputs.coolify-app-uuid != '' && inputs.publish-image) }}", str(steps[n].get("if")))
     add("target step always runs (legacy callers read it too)", "if" not in steps["Resolve the Coolify target"], "")
     raw = open(WORKFLOW).read().split("jobs:", 1)[1]
     add("no Coolify step reads the coolify-app-uuid input directly (only the target step does)",
-        raw.count("inputs.coolify-app-uuid") == 1, str(raw.count("inputs.coolify-app-uuid")))
+        raw.count("inputs.coolify-app-uuid") == 4,   # the target step, and the three checkout steps' guard
+        str(raw.count("inputs.coolify-app-uuid")))
 
     # The step list is the legacy path too: custom support adds no step and removes none.
     # (the two "" are the checkout and login-action steps, which have `uses` and no name)
     add("step list unchanged by custom support (legacy path included)", names == [
         "", "Require the workflow's own ref",
         "Check out workspace-ci at its own ref", "Move workspace-ci out of the workspace", "Read the build contract",
-        "Resolve the Coolify target", "Skip if this commit is already version-tagged", "Derive version from the squash commit title",
+        "Refuse environments (not supported by this release workflow yet)", "Resolve the Coolify target", "Skip if this commit is already version-tagged", "Derive version from the squash commit title",
         "Resolve the version to release", "Resolve the PR head SHA this merge came from", "",
         "Refuse to deploy an image whose checks were skipped", "Sync Coolify from build.yml", "Promote the tested image to ${{ steps.ver.outputs.version }}", "Push git tag", "Write the Release state helper",
         "Set APP_VERSION on the Coolify application", "Point the Coolify application at ${{ steps.v.outputs.version }}", "Deploy",

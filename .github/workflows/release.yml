@@ -68,7 +68,7 @@ jobs:
       # Runs before anything is minted, so a bad contract fails with no tag and no image promoted
       # (the Coolify sync, further down, also runs before the promote and the tag).
       - name: Require the workflow's own ref
-        if: inputs.contract
+        if: ${{ inputs.contract || (inputs.coolify-app-uuid != '' && inputs.publish-image) }}
         env:
           WF_REPO: ${{ job.workflow_repository }}
           WF_SHA: ${{ job.workflow_sha }}
@@ -79,7 +79,7 @@ jobs:
           fi
 
       - name: Check out workspace-ci at its own ref
-        if: inputs.contract
+        if: ${{ inputs.contract || (inputs.coolify-app-uuid != '' && inputs.publish-image) }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
@@ -88,7 +88,7 @@ jobs:
           persist-credentials: false
 
       - name: Move workspace-ci out of the workspace
-        if: inputs.contract
+        if: ${{ inputs.contract || (inputs.coolify-app-uuid != '' && inputs.publish-image) }}
         run: |
           set -euo pipefail
           if [ -e "$RUNNER_TEMP/ws-ci" ]; then
@@ -102,6 +102,18 @@ jobs:
         id: contract
         if: inputs.contract
         run: bash "$RUNNER_TEMP/ws-ci/contract/read.sh" .github/build.yml
+
+      # The contract can name environments (test, prod), but this workflow deploys one app. Until it deploys
+      # them, refuse before anything is minted rather than ship to the wrong place or skip a stage silently.
+      - name: Refuse environments (not supported by this release workflow yet)
+        if: inputs.contract
+        env:
+          ENVIRONMENTS: ${{ steps.contract.outputs.environments }}
+        run: |
+          if [ -n "${ENVIRONMENTS:-}" ]; then
+            echo "::error::build.yml names environments, which this release workflow does not support yet. Nothing was minted, promoted or deployed."
+            exit 1
+          fi
 
       # The one place the Coolify target is decided; every Coolify step below reads steps.target.outputs.uuid.
       # Legacy mode: the coolify-app-uuid input, unchanged. Contract mode: build.yml's coolify-app.
