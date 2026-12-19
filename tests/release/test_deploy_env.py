@@ -36,14 +36,19 @@ class Rec(tr.Stub):
         Rec.reqs.append((self.command, self.path.split("?")[0] + ("?" + self.path.split("?")[1] if "?" in self.path else "")))
 
 
-def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=None, extra_state=None, cancel_after_polls=None):
+def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=None, extra_state=None, cancel_after_polls=None,
+        cancel_in_outcome=None):
     tr.Stub.script, tr.Stub.polls, tr.Stub.app, tr.Stub.patches = dict(script or {}), 0, {}, []
     Rec.reqs = []
     base = tempfile.mkdtemp()
     try:
         state = os.path.join(base, "gh-state.json")
-        json.dump({"releases": releases or {}, "fail": fail or [], "fail_once": [], "calls": [], **(extra_state or {})},
-                  open(state, "w"))
+        marker = os.path.join(base, "slow.marker")
+        st0 = {"releases": releases or {}, "fail": fail or [], "fail_once": [], "calls": [], **(extra_state or {})}
+        if cancel_in_outcome:
+            # the pending edit is the first one; every edit after it is slow
+            st0["slow_edit"] = {"after": 1, "secs": cancel_in_outcome, "marker": marker}
+        json.dump(st0, open(state, "w"))
         bindir = os.path.join(base, "bin")
         os.makedirs(bindir)
         shutil.copy(tr.FAKE_GH, os.path.join(bindir, "gh"))
@@ -66,7 +71,7 @@ def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=N
         e.update(env or {})
         e = {k: v for k, v in e.items() if v is not None}
         cmd = ["bash", "--noprofile", "--norc", "-eo", "pipefail", script_path, *argv]
-        if cancel_after_polls is None:
+        if cancel_after_polls is None and not cancel_in_outcome:
             r = subprocess.run(cmd, env=e, capture_output=True, text=True, cwd=base, timeout=60)
         else:
             # What a GitHub cancel does: SIGINT, then SIGTERM, once the script is waiting between polls.
@@ -74,9 +79,15 @@ def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=N
             import time
             pr = subprocess.Popen(cmd, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=base)
             t0 = time.time()
-            while tr.Stub.polls < cancel_after_polls and time.time() - t0 < 30 and pr.poll() is None:
-                time.sleep(0.05)
-            time.sleep(0.3)
+            if cancel_in_outcome:
+                # once the outcome edit is under way (it has landed and is slow to return)
+                while not os.path.exists(marker) and time.time() - t0 < 30 and pr.poll() is None:
+                    time.sleep(0.02)
+                time.sleep(0.1)
+            else:
+                while tr.Stub.polls < cancel_after_polls and time.time() - t0 < 30 and pr.poll() is None:
+                    time.sleep(0.05)
+                time.sleep(0.3)
             for sig in (signal.SIGINT, signal.SIGTERM):
                 if pr.poll() is None:
                     os.kill(pr.pid, sig)
@@ -352,6 +363,95 @@ def rows(port):
     r = deploy(port, releases=rel("⏳ test deploying\n" + NOTES), script=slow, cancel_after_polls=2, env={"POLL_INTERVAL": "30", "POLL_TIMEOUT": "600"})
     add("cancel after an earlier cancelled run left a ⏳ line: still one outcome line, no ⏳",
         len([l for l in lines(r) if l.startswith(STATE_MARKS)]) == 1 and "⏳" not in body(r), body(r))
+
+    # ---- a cancel that lands while the outcome line is being written ----
+    fin = {"deployments": [(200, "finished")], "app_override": {"status": "running:healthy"}}
+    r = deploy(port, releases=pend, script=fin, cancel_in_outcome=2)
+    marked = [l for l in lines(r) if l.startswith(STATE_MARKS)]
+    add("cancel during the ok line: one outcome line (the ✅), no cancelled line, exit 0, outcome=ok written",
+        r["rc"] == 0 and len(marked) == 1 and re.fullmatch("✅ test " + ts, marked[0]) and "cancelled" not in body(r)
+        and "outcome=ok" in r["output"].splitlines() and "stage=" not in r["out"], str(r["rc"]) + r["out"] + body(r))
+    r = deploy(port, releases=pend, script={"deployments": [(200, "failed")]}, cancel_in_outcome=2)
+    marked = [l for l in lines(r) if l.startswith(STATE_MARKS)]
+    add("cancel during the failed line: one ❌ line with its own stage, no cancelled line, exit 1, stage=deploying last",
+        r["rc"] == 1 and len(marked) == 1 and re.fullmatch("❌ test deploy failed " + ts + r" \(deploying\)", marked[0])
+        and "cancelled" not in body(r) and r["stdout"].rstrip("\n").split("\n")[-1] == "stage=deploying", str(r["rc"]) + r["out"] + body(r))
+    r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_tag": "v9.9.9"}, cancel_in_outcome=2)
+    marked = [l for l in lines(r) if l.startswith(STATE_MARKS)]
+    add("cancel during the superseded line: one ⏸ line, exit 0, outcome=superseded written",
+        r["rc"] == 0 and marked == ["⏸ test superseded by v9.9.9"] and "outcome=superseded" in r["output"].splitlines(), str(r["rc"]) + r["out"] + body(r))
+
+    # ---- a failed or cancelled deploy puts the app's tag back ----
+    OLDV = "v1.2.2"
+
+    def app_writes():
+        """The PATCHes after the two forward ones: (tag, APP_VERSION) values written by a restore."""
+        extra = tr.Stub.patches[2:]
+        tag = [b["docker_registry_image_tag"] for b in extra if "docker_registry_image_tag" in b]
+        ver = [b["data"][0]["value"] for b in extra if "data" in b]
+        return tag, ver
+
+    no_deploy_after = lambda r: len([x for x in r["reqs"] if x[0] == "POST"]) == 1
+    last = lambda r: r["stdout"].rstrip("\n").split("\n")[-1]
+    fdep = {"deployments": [(200, "in_progress"), (200, "failed")]}
+    r = deploy(port, releases=pend, script=fdep, extra=["--previous", OLDV])
+    add("restore: failed at deploying with --previous writes the tag and APP_VERSION back, no extra deploy POST, stage= still last",
+        r["rc"] == 1 and app_writes() == ([OLDV], [OLDV]) and no_deploy_after(r) and last(r) == "stage=deploying"
+        and "restored the app's tag to " + OLDV in r["out"] and "(deploying)" in lines(r)[0], json.dumps(tr.Stub.patches) + r["out"])
+    r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "exited"}}, extra=["--previous", OLDV])
+    add("restore: failed at health restores too", r["rc"] == 1 and app_writes() == ([OLDV], [OLDV]) and last(r) == "stage=health", r["out"])
+    r = deploy(port, releases=pend, script=fdep)
+    add("restore: no --previous, nothing is written back and no extra read",
+        r["rc"] == 1 and len(tr.Stub.patches) == 2 and last(r) == "stage=deploying" and "restored" not in r["out"], json.dumps(tr.Stub.patches) + r["out"])
+    r = deploy(port, releases=pend, script=fdep, extra=["--previous", VER])
+    add("restore: --previous equal to this version restores nothing", r["rc"] == 1 and len(tr.Stub.patches) == 2, json.dumps(tr.Stub.patches))
+    r = deploy(port, releases=pend, script={"patch_code": 422, "fail_body": b'{"message":"nope"}'}, extra=["--previous", OLDV])
+    add("restore: failed before the tag PATCH (APP_VERSION refused) writes nothing and reads nothing",
+        r["rc"] == 1 and last(r) == "stage=queued" and len(tr.Stub.patches) == 1 and [m for m, _ in r["reqs"]] == ["PATCH"], json.dumps(r["reqs"]) + r["out"])
+    r = deploy(port, releases=pend, script={"fail_patch_at": 1, "fail_body": b'{"message":"nope"}', "app_tag_initial": OLDV},
+               extra=["--previous", OLDV])
+    add("restore: a refused tag PATCH leaves the old tag alone (the re-read shows it is not this version)",
+        r["rc"] == 1 and last(r) == "stage=image" and len(tr.Stub.patches) == 2, json.dumps(tr.Stub.patches) + r["out"])
+    r = deploy(port, releases=pend, script=dict(fdep, app_tag_seq=[VER, "v9.9.9"]), extra=["--previous", OLDV])
+    add("restore: the tag moved to someone else's version meanwhile: nothing is written",
+        r["rc"] == 1 and len(tr.Stub.patches) == 2 and last(r) == "stage=deploying" and "restored" not in r["out"], json.dumps(tr.Stub.patches) + r["out"])
+    r = deploy(port, releases=pend, script={"deployments": [(200, "failed")], "app_tag": "v9.9.9"}, extra=["--previous", OLDV])
+    add("restore: a superseded deploy restores nothing", r["rc"] == 0 and len(tr.Stub.patches) == 2, json.dumps(tr.Stub.patches))
+    r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "running:healthy"}}, extra=["--previous", OLDV])
+    add("restore: an ok deploy restores nothing", r["rc"] == 0 and len(tr.Stub.patches) == 2, json.dumps(tr.Stub.patches))
+    r = deploy(port, releases=pend, script=dict(fdep, fail_patch_at=2, fail_body=b'{"message":"nope"}'), extra=["--previous", OLDV])
+    add("restore: a refused tag write is a warning only: same exit code, APP_VERSION still tried, stage= last",
+        r["rc"] == 1 and "::warning::could not put the app's image tag back to " + OLDV in r["out"] and "restored the app's tag" not in r["out"]
+        and app_writes() == ([OLDV], [OLDV]) and last(r) == "stage=deploying", json.dumps(tr.Stub.patches) + r["out"])
+    r = deploy(port, releases=pend, script=dict(fdep, fail_patch_at=3, fail_body=b'{"message":"nope"}'), extra=["--previous", OLDV])
+    add("restore: a refused APP_VERSION write is a warning only, stage= last",
+        r["rc"] == 1 and "::warning::could not put APP_VERSION back to " + OLDV in r["out"] and last(r) == "stage=deploying", json.dumps(tr.Stub.patches) + r["out"])
+    r = deploy(port, releases=pend, script=dict(fdep, app_code=500), extra=["--previous", OLDV])
+    add("restore: an unreadable app record means nothing is written", r["rc"] == 1 and len(tr.Stub.patches) == 2 and last(r) == "stage=deploying", r["out"])
+    r = deploy(port, releases=pend, script=slow, cancel_after_polls=2, extra=["--previous", OLDV], env={"POLL_INTERVAL": "30", "POLL_TIMEOUT": "600"})
+    add("restore: a cancel after the tag changed restores it, ❌ (cancelled), stage=deploying last",
+        r["rc"] != 0 and app_writes() == ([OLDV], [OLDV]) and no_deploy_after(r) and last(r) == "stage=deploying"
+        and re.fullmatch("❌ test deploy failed " + ts + r" \(cancelled\)", lines(r)[0]), str(r["rc"]) + json.dumps(tr.Stub.patches) + r["out"])
+    r = deploy(port, releases=pend, script=slow, cancel_after_polls=2, env={"POLL_INTERVAL": "30", "POLL_TIMEOUT": "600"})
+    add("restore: a cancel without --previous writes nothing back", r["rc"] != 0 and len(tr.Stub.patches) == 2, json.dumps(tr.Stub.patches))
+
+    # ---- arguments are checked before any call ----
+    base_args = {"--uuid": "app1uuid", "--version": VER, "--env": "test", "--repo": "owner/repo"}
+    for flag, bad in (("--version", "1.2.3"), ("--version", "v1.2"), ("--version", "v1.2.3-rc1"), ("--version", 'v1.2.3","x":"y'),
+                      ("--version", "v1.2.3\nv1.2.4"), ("--version", ""), ("--uuid", "App1uuid"), ("--uuid", "abc"), ("--uuid", "app1uuid/../x"),
+                      ("--uuid", 'app1uuid"x'), ("--uuid", "a" * 65), ("--previous", "1.2.2"), ("--previous", "v1.2"), ("--previous", 'v1.2.2"}')):
+        args = dict(base_args)
+        args[flag] = bad
+        argv = [x for k, v in args.items() for x in (k, v)] + ([] if flag == "--previous" else [])
+        if flag == "--previous":
+            argv += ["--previous", bad]
+        r = run(port, argv, script_path=DEPLOY, releases=pend)
+        add("argument check: %s %r is refused with exit 2 before any call" % (flag, bad),
+            r["rc"] == 2 and not r["reqs"] and not r["calls"] and flag.lstrip("-") in r["out"].replace("--", ""), r["out"])
+    r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "running:healthy"}}, extra=["--previous", ""])
+    add("an empty --previous is the same as none", r["rc"] == 0, r["out"])
+    r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "running:healthy"}}, extra=["--previous", OLDV])
+    add("a good --previous changes nothing on an ok deploy", r["rc"] == 0 and "outcome=ok" in r["output"].splitlines(), r["out"])
 
     # ---- the outcome the workflow reads to decide whether to write the "left" line ----
     r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "running:healthy"}})

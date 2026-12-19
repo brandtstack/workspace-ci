@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# deploy-env.sh --uuid COOLIFY_UUID --version vX.Y.Z --env test|prod --repo OWNER/NAME [--deployments]
+# deploy-env.sh --uuid COOLIFY_UUID --version vX.Y.Z --env test|prod --repo OWNER/NAME [--previous vX.Y.Z] [--deployments]
 #
 # Deploys one Coolify app at one version and waits for the outcome, and records it on the Release (scripts/record.sh).
 # Used by promote.yml; release.yml keeps its own inline steps. Credentials and endpoints come from the environment, never argv: BEARER, CFID, CFSEC, GH_TOKEN,
@@ -21,30 +21,42 @@
 # The Release gets scripts/record.sh lines: pending first, then ok, failed or superseded. On exit 0 the step output
 # "outcome" is ok or superseded (a caller writes its "left" line only for ok).
 # --deployments: passed to record.sh (mirrors the outcome as a GitHub Deployment).
+# --previous: the version the app ran before (promote.yml reads it first). Arguments are checked before any call:
+# --version and --previous must be vX.Y.Z, --uuid 8-64 lowercase letters and digits; anything else exits 2.
+#
+# A failed or cancelled deploy puts the app's configured tag and APP_VERSION back to --previous: the old container
+# keeps serving, and a status tool, a restart or a hand redeploy must not see (or pull) the version that failed. It
+# is done only when the tag was changed by this run, --previous is a version other than this one, and the app's tag
+# is still this version when re-read (if it moved, someone else owns it). Best effort: a refused write is a
+# ::warning:: and changes nothing else; it never starts a deployment. A superseded deploy restores nothing.
 #
 # A cancelled run (GitHub sends SIGINT, then SIGTERM, to the step's process group): once the pending line is written
 # and no outcome is recorded yet, a trap records "failed <env> <version> cancelled" (best effort; the Deployment ends
 # failure with --deployments) and exits 1 with "stage=<stage it was in>" as the last line. Waits are `sleep & wait`, so
-# the trap runs at once and does not sit out the sleep.
+# the trap runs at once and does not sit out the sleep. A cancel that lands while an outcome line (ok, failed,
+# superseded) is being written does not add a "cancelled" line: that outcome stands and the script ends with its own
+# exit code, stage= line and `outcome` output.
 #
 # Response bodies can echo env values: only HTTP codes and a sanitised one-line message are ever printed.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-uuid=""; VER=""; env_name=""; repo=""; deployments=false
+uuid=""; VER=""; env_name=""; repo=""; previous=""; deployments=false
 while [ $# -gt 0 ]; do
   case "$1" in
-    --uuid) uuid="${2:?--uuid needs a value}"; shift 2 ;;
-    --version) VER="${2:?--version needs a value}"; shift 2 ;;
-    --env) env_name="${2:?--env needs a value}"; shift 2 ;;
-    --repo) repo="${2:?--repo needs a value}"; shift 2 ;;
+    --uuid|--version|--env|--repo|--previous)
+      [ $# -ge 2 ] || { echo "deploy-env.sh: $1 needs a value" >&2; exit 2; }
+      case "$1" in --uuid) uuid="$2" ;; --version) VER="$2" ;; --env) env_name="$2" ;; --repo) repo="$2" ;; --previous) previous="$2" ;; esac
+      shift 2 ;;
     --deployments) deployments=true; shift ;;
     *) echo "deploy-env.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
 case "$env_name" in test|prod) ;; *) echo "deploy-env.sh: --env must be test or prod" >&2; exit 2 ;; esac
-[[ "$uuid" =~ ^[A-Za-z0-9]+$ ]] || { echo "deploy-env.sh: --uuid is missing or not a Coolify uuid" >&2; exit 2; }
-[ -n "$VER" ] || { echo "deploy-env.sh: --version is required" >&2; exit 2; }
+VERSION_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'
+[[ "$uuid" =~ ^[a-z0-9]{8,64}$ ]] || { echo "deploy-env.sh: --uuid is missing or not a Coolify uuid (8-64 lowercase letters and digits)" >&2; exit 2; }
+[[ "$VER" =~ $VERSION_RE ]] || { echo "deploy-env.sh: --version must look like v1.2.3" >&2; exit 2; }
+[ -z "$previous" ] || [[ "$previous" =~ $VERSION_RE ]] || { echo "deploy-env.sh: --previous must look like v1.2.3" >&2; exit 2; }
 [ -n "$repo" ] || { echo "deploy-env.sh: --repo is required" >&2; exit 2; }
 export GH_REPO="$repo"
 
@@ -73,7 +85,13 @@ trap 'rm -rf "$T"' EXIT
 dep_id=""
 cur_stage=queued          # the stage now running, for the cancel trap
 pending_started=false     # set just before the pending line is written
-outcome_recorded=false    # set once an ok, failed or superseded line has been written
+outcome_kind=""           # ok, failed or superseded: set BEFORE that outcome line is written
+outcome_stage=""          # the stage= line of a failed outcome
+out_written=false         # the `outcome` output has been written
+tag_touched=false         # set just before this run changes the app's image tag
+restore_own=""            # yes or no once the tag has been re-read for the restore
+tag_write=""              # "", done or failed: the restore's image tag write
+ver_write=""              # "", done or failed: the restore's APP_VERSION write
 sleeper=""
 rec() {   # rec KIND [DETAIL]
   local opts=(--repo "$repo")
@@ -84,23 +102,69 @@ rec() {   # rec KIND [DETAIL]
   case "$1" in pending) dep_id="$(printf '%s\n' "$out" | sed -n 's/^deployment_id=\([0-9][0-9]*\)$/\1/p' | tail -n1)" ;; esac
 }
 
-fail() {   # fail STAGE: record, print the stage LAST, exit 1
+version_body() {   # APP_VERSION upsert body, built by jq so no value is ever spliced into JSON text
+  jq -nc --arg v "$1" '{data: [{key: "APP_VERSION", value: $v, is_buildtime: false, is_runtime: true, is_preview: false}]}'
+}
+tag_body() { jq -nc --arg v "$1" '{docker_registry_image_tag: $v}'; }
+
+# Puts the app's tag and APP_VERSION back to --previous after a failed or cancelled deploy (see the header). It may run
+# a second time when a cancel lands in the middle of it: each step that is done is not repeated.
+restore_tag() {
+  [ "$tag_touched" = true ] && [ -n "$previous" ] && [ "$previous" != "$VER" ] || return 0
+  local code own
+  if [ -z "$restore_own" ]; then
+    code=$(call 15 GET "${API}/applications/${uuid}")
+    own=no
+    if [ "$code" = 200 ]; then
+      own=$(jq -rs --arg v "$VER" 'if length == 1 and (.[0] | type) == "object" and .[0].docker_registry_image_tag == $v then "yes" else "no" end' "$R" 2>/dev/null || echo no)
+    fi
+    restore_own="$own"
+    [ "$own" = yes ] || echo "the app's tag is not ${VER} any more, or could not be read (HTTP ${code}); not touching it"
+  fi
+  [ "$restore_own" = yes ] || return 0
+  if [ -z "$tag_write" ]; then
+    code=$(call 30 PATCH "${API}/applications/${uuid}" "$(tag_body "$previous")")
+    if [ "$code" = 200 ]; then tag_write=done; else tag_write=failed; echo "::warning::could not put the app's image tag back to ${previous} (HTTP ${code})"; fi
+  fi
+  if [ -z "$ver_write" ]; then
+    code=$(call 30 PATCH "${API}/applications/${uuid}/envs/bulk" "$(version_body "$previous")")
+    if [ "$code" = 200 ] || [ "$code" = 201 ]; then ver_write=done; else ver_write=failed; echo "::warning::could not put APP_VERSION back to ${previous} (HTTP ${code})"; fi
+  fi
+  if [ "$tag_write" = done ] && [ "$ver_write" = done ]; then echo "restored the app's tag to ${previous}"; fi
+}
+
+# The one way out once an outcome is decided; also what a cancel falls into while the outcome line is being written.
+settle() {
+  case "$outcome_kind" in
+    ok|superseded)
+      if [ "$out_written" = false ]; then
+        out_written=true
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "outcome=${outcome_kind}" >> "$GITHUB_OUTPUT"; fi
+      fi
+      exit 0 ;;
+    *)
+      restore_tag
+      echo "stage=${outcome_stage}"
+      exit 1 ;;
+  esac
+}
+
+fail() {   # fail STAGE: record, restore the tag, print the stage LAST, exit 1
+  outcome_kind=failed; outcome_stage="$1"
   rec failed "$1"
-  outcome_recorded=true
-  echo "stage=$1"
-  exit 1
+  settle
 }
 
 on_cancel() {
   trap '' TERM INT   # the second signal of the pair must not cut the record short; children inherit the ignore
   [ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null || true
   echo "::warning::cancelled while in stage ${cur_stage}"
-  if [ "$pending_started" = true ] && [ "$outcome_recorded" = false ]; then
-    outcome_recorded=true
-    rec failed cancelled
+  # An outcome line already started (or written): it stands, no "cancelled" line is added.
+  if [ -z "$outcome_kind" ]; then
+    outcome_kind=failed; outcome_stage="$cur_stage"
+    if [ "$pending_started" = true ]; then rec failed cancelled; fi
   fi
-  echo "stage=${cur_stage}"
-  exit 1
+  settle
 }
 trap on_cancel TERM INT
 
@@ -126,8 +190,7 @@ cur_stage=queued
 # when the key does not exist yet, so the very first release of each app would fail. /envs/bulk upserts, verified
 # non-destructive (it contains no delete/whereNotIn), so it cannot disturb DATABASE_URL or the ACCESS_* vars.
 # The success status is 201, not 200.
-code=$(call 30 PATCH "${API}/applications/${uuid}/envs/bulk" \
-  "{\"data\":[{\"key\":\"APP_VERSION\",\"value\":\"${VER}\",\"is_buildtime\":false,\"is_runtime\":true,\"is_preview\":false}]}")
+code=$(call 30 PATCH "${API}/applications/${uuid}/envs/bulk" "$(version_body "$VER")")
 echo "APP_VERSION upsert -> ${code}"
 if [ "$code" != "200" ] && [ "$code" != "201" ]; then
   msg=$(msg_of)
@@ -139,7 +202,8 @@ cur_stage=image
 # ---- stage image: why two calls: /deploy accepts a docker_tag input but rejects it unless pull_request_id is also
 # set ("docker_tag requires pull_request_id", DeployController.php), so the tag must be persisted on the application
 # first. A constraint of the API, not a style choice.
-code=$(call 30 PATCH "${API}/applications/${uuid}" "{\"docker_registry_image_tag\":\"${VER}\"}")
+tag_touched=true   # before the call: a response lost on the way may still have changed the tag (the restore re-reads it)
+code=$(call 30 PATCH "${API}/applications/${uuid}" "$(tag_body "$VER")")
 echo "image tag PATCH -> ${code}"
 if [ "$code" != "200" ]; then
   msg=$(msg_of)
@@ -227,11 +291,10 @@ case "$tag_state" in
     fi ;;
 esac
 if [ "$tag_state" = "moved" ]; then
+  outcome_kind=superseded
   rec superseded "${shown:-a newer version}"
-  outcome_recorded=true
-  if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "outcome=superseded" >> "$GITHUB_OUTPUT"; fi
   echo "deployment ${DEP} ended '${status}'; the app has moved on to ${shown:-a newer version}"
-  exit 0
+  settle
 fi
 if [ "$status" != "finished" ]; then
   echo "::error::Coolify deployment ${DEP} ended '${status}'; ${VER} is not in production."
@@ -251,7 +314,6 @@ if [ "$health" != ok ]; then
   echo "::error::finished, but the app's status is '${appstatus:-unreadable}', not running and healthy."
   fail health
 fi
+outcome_kind=ok
 rec ok
-outcome_recorded=true
-if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "outcome=ok" >> "$GITHUB_OUTPUT"; fi
-exit 0
+settle

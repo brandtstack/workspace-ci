@@ -430,6 +430,14 @@ died) is replaced by the next deploy's own line, never duplicated, and an outcom
 environment. Two jobs editing one Release at once can lose a line, so each write is read back and redone, up to three
 tries, until it is there. A body saved through GitHub's web editor (CRLF line ends) is read the same way.
 
+A failed or cancelled deploy puts the app's configured image tag and `APP_VERSION` back to the version it replaced (the
+old container keeps serving, and a status tool, a restart or a hand redeploy must not pick up the failed version). It
+only does so while the app's tag is still the version this run set; a refused write is a warning, and nothing is
+redeployed. A `⏸ superseded` deploy ends with outcome `superseded` and exit 0 in `deploy-env.sh`, but `promote.yml`
+then fails the job (`Stop when superseded`), so with `auto` the run does not go on to the next environment: a newer
+deploy that took over `test` is not followed by this older version going to `prod`. `deploy-env.sh` checks its
+arguments before any call: `--version` and `--previous` must be `vX.Y.Z`, `--uuid` 8-64 lowercase letters and digits.
+
 The version check in the deploy script compares the app's configured image tag, which the script itself just set, so
 it only catches a change made from outside. What proves the new image is the one running is Coolify's own rule that a
 deployment ends `failed` when the new container does not pass its health check (the old container keeps serving),

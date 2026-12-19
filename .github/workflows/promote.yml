@@ -266,11 +266,25 @@ jobs:
           UUID: ${{ matrix.uuid }}
           ENV_NAME: ${{ matrix.name }}
           VERSION: ${{ inputs.version }}
+          # On a failed or cancelled deploy the script puts the app's tag back to this version.
+          PREVIOUS: ${{ steps.previous.outputs.previous }}
           GH_TOKEN: ${{ github.token }}
           BEARER: ${{ secrets.COOLIFY_TOKEN }}
           CFID:   ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CFSEC:  ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-        run: bash "$RUNNER_TEMP/ws-ci/scripts/deploy-env.sh" --uuid "$UUID" --version "$VERSION" --env "$ENV_NAME" --repo "$GITHUB_REPOSITORY" --deployments
+        run: bash "$RUNNER_TEMP/ws-ci/scripts/deploy-env.sh" --uuid "$UUID" --version "$VERSION" --env "$ENV_NAME" --repo "$GITHUB_REPOSITORY" --previous "$PREVIOUS" --deployments
+
+      # A superseded deploy is not a failure of the app (the script exits 0 with outcome=superseded), but this run must
+      # not go on: failing here lets fail-fast stop the next environment, so a newer deploy that took over test is
+      # not followed by an older version going to prod. Skipped after a failed Deploy, as every step is.
+      - name: Stop when superseded
+        env:
+          ENV_NAME: ${{ matrix.name }}
+          OUTCOME: ${{ steps.deploy.outputs.outcome }}
+        run: |
+          [ "${OUTCOME:-}" = superseded ] || exit 0
+          echo "::error::${ENV_NAME} was superseded by a newer deploy; stopping before the next environment"
+          exit 1
 
       # Runs only after a successful deploy (no always()), and only for a deploy that was not superseded.
       # Which Release was live is read off the Releases (scripts/record-left.sh), not off the app's configured tag,

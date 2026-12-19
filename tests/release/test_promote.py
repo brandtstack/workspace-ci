@@ -287,7 +287,9 @@ def rows(port):
     s = Scenario(port, releases={VER: {"body": "n\n", "latest": False}})
     try:
         rd = subprocess.run(["bash", os.path.join(ROOT, "contract", "read.sh"), os.path.join(ROOT, "fixtures", "environments", ".github", "build.yml")],
-                            capture_output=True, text=True, timeout=120)
+                            capture_output=True, text=True, timeout=120,
+                            # read.sh writes to $GITHUB_OUTPUT when set (always, on a runner) and to stdout otherwise
+                            env={k: v for k, v in os.environ.items() if k not in ("GITHUB_OUTPUT", "GITHUB_REPOSITORY")})
         o = parse_out(rd.stdout)
         r = s.run("plan", PLAN, plan_env(ENVIRONMENT="auto", ENVIRONMENTS=o.get("environments", ""), FAMILY=o.get("family", ""), NODE=o.get("node", ""), GO=o.get("go", "")))
         add("plan: the contract reader's own output for fixtures/environments plans the auto environments",
@@ -297,6 +299,7 @@ def rows(port):
 
     # ---- deploy: the whole run, step by step ----
     PREV, DEP, LEFT = "Read the version now deployed", "Deploy", "Record the version that was left"
+    STOP = "Stop when superseded"
     ok_script = {"deployments": [(200, "in_progress"), (200, "finished")], "app_override": {"status": "running:healthy"}}
 
     def deploy_run(env_name="prod", target=VER, previous=OLD, releases=None, script=None, fam="spa", tool="node"):
@@ -313,7 +316,8 @@ def rows(port):
             res["prev"] = s.run("deploy", PREV, e)
             pv = res["prev"]["outputs"].get("previous", "")
             res["sync"] = s.run("deploy", "Sync Coolify from build.yml", e)
-            res["deploy"] = s.run("deploy", DEP, e)
+            res["deploy"] = s.run("deploy", DEP, dict(e, PREVIOUS=pv))
+            res["stop"] = s.run("deploy", STOP, dict(e, OUTCOME=res["deploy"]["outputs"].get("outcome", "")))
             res["left"] = s.run("deploy", LEFT, dict(e, PREVIOUS=pv, OUTCOME=res["deploy"]["outputs"].get("outcome", "")))
             res["final"] = res["left"]
             return res
@@ -380,6 +384,14 @@ def rows(port):
     res = deploy_run(script={"deployments": [(200, "finished")], "app_override": {"status": "running:healthy"}, "app_tag": "v9.9.9"})
     add("a deploy that a newer merge superseded writes no left line",
         res["deploy"]["rc"] == 0 and res["deploy"]["outputs"].get("outcome") == "superseded" and not any("↩" in x["body"] for x in res["left"]["rel"].values()), res["deploy"]["out"])
+    add("a superseded deploy stops the run: the stop step prints the error and exits 1, so fail-fast skips the next environment",
+        res["stop"]["rc"] == 1 and "::error::prod was superseded by a newer deploy; stopping before the next environment" in res["stop"]["out"], res["stop"]["out"])
+    res = deploy_run(env_name="test")
+    add("a deploy that ended ok passes the stop step silently", res["stop"]["rc"] == 0 and "::error::" not in res["stop"]["out"], res["stop"]["out"])
+    res = deploy_run(script={"deployments": [(200, "in_progress"), (200, "failed")]})
+    add("a failed deploy: the Deploy step restores the app's tag to the version it replaced, with no further deploy call",
+        res["deploy"]["rc"] == 1 and res["deploy"]["stdout"].rstrip("\n").split("\n")[-1] == "stage=deploying"
+        and "restored the app's tag to " + OLD in res["deploy"]["out"] and len([m for m, _ in res["deploy"]["reqs"] if m == "POST"]) == 1, res["deploy"]["out"])
     s2 = Scenario(port, releases={VER: {"body": "notes\n", "latest": False}, OLD: {"body": "notes\n", "latest": True}},
                   script=dict(ok_script, app_tag_initial=OLD), extra_state={"fail_deployments": True})
     try:
@@ -572,7 +584,19 @@ def rows(port):
     add("promote.yml: no caller-controlled input is interpolated into a run: block",
         not any("${{ inputs." in s.get("run", "") or "${{ matrix." in s.get("run", "") for j in wf["jobs"].values() for s in j["steps"]), "")
     add("promote.yml: the Deploy step runs deploy-env.sh with --deployments and nothing is piped after it (its last line is the stage)",
-        re.search(r'deploy-env\.sh"? --uuid "\$UUID" --version "\$VERSION" --env "\$ENV_NAME" --repo "\$GITHUB_REPOSITORY" --deployments\s*$', step_run("deploy", DEP).strip()) is not None, step_run("deploy", DEP))
+        re.search(r'deploy-env\.sh"? --uuid "\$UUID" --version "\$VERSION" --env "\$ENV_NAME" --repo "\$GITHUB_REPOSITORY" --previous "\$PREVIOUS" --deployments\s*$', step_run("deploy", DEP).strip()) is not None, step_run("deploy", DEP))
+    dstep = [x for x in job_steps("deploy") if x.get("name") == "Deploy"][0]
+    add("promote.yml: the Deploy step passes the version read before the deploy as PREVIOUS",
+        dstep["env"].get("PREVIOUS") == "${{ steps.previous.outputs.previous }}", str(dstep.get("env")))
+    names = [x.get("name") for x in job_steps("deploy")]
+    add("promote.yml: 'Stop when superseded' sits after Deploy and before the left step",
+        "Stop when superseded" in names and names.index("Deploy") < names.index("Stop when superseded") < names.index("Record the version that was left"), str(names))
+    stop = [x for x in job_steps("deploy") if x.get("name") == "Stop when superseded"][0]
+    add("promote.yml: the stop step reads the Deploy step's outcome and the environment through env, with no always()/failure()",
+        stop["env"].get("OUTCOME") == "${{ steps.deploy.outputs.outcome }}" and stop["env"].get("ENV_NAME") == "${{ matrix.name }}"
+        and "if" not in stop, str(stop))
+    add("promote.yml: the left step still skips unless the outcome is ok",
+        'OUTCOME: ${{ steps.deploy.outputs.outcome }}' in text and '[ "${OUTCOME:-}" = ok ]' in step_run("deploy", "Record the version that was left"), "")
     add("promote.yml: the left step has no always()/failure() condition (it runs only after a successful deploy)",
         not any("always()" in str(s.get("if", "")) or "failure()" in str(s.get("if", "")) for s in job_steps("deploy")), "")
     return checks

@@ -112,7 +112,15 @@ if argv[:1] == ["release"] and len(argv) >= 3:
             for v in rel.values():
                 v["latest"] = False   # GitHub keeps one Latest Release
             rel[tag]["latest"] = True
+        state["edits"] = state.get("edits", 0) + 1
         save()
+        slow = state.get("slow_edit")
+        if slow and state["edits"] > slow.get("after", 0):
+            # "slow_edit": {"after": N, "secs": S, "marker": path}. Edits after the N-th land, then take S seconds to
+            # return: a test signals the script in that window (the marker file says it has started).
+            open(slow["marker"], "w").close()
+            import time
+            time.sleep(slow["secs"])
         sys.exit(0)
 save()
 sys.stderr.write("fake gh: unhandled %r\n" % argv)

@@ -78,6 +78,9 @@ class Stub(http.server.BaseHTTPRequestHandler):
                 return self.raw(200, s["app_raw"])
             # "app_tag" pins the tag; otherwise it is the one a PATCH stored, else "app_tag_initial", else VER
             tag = s["app_tag"] if "app_tag" in s else Stub.app.get("docker_registry_image_tag", s.get("app_tag_initial", VER))
+            if "app_tag_seq" in s:
+                # served in order, the last one repeats (a second reader sees what a third party changed meanwhile)
+                tag = s["app_tag_seq"].pop(0) if len(s["app_tag_seq"]) > 1 else s["app_tag_seq"][0]
             return self.reply(s.get("app_code", 200), dict(Stub.app, docker_registry_image_tag=tag,
                                                            planted=FX["PLANTED"], **s.get("app_override", {})))
         if self.path.startswith("/api/v1/deploy"):
