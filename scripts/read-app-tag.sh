@@ -4,7 +4,8 @@
 # Reads the image tag a Coolify app is running now and writes `previous=<vX.Y.Z>` to GITHUB_OUTPUT (stdout when
 # unset). The tag counts only when it is exactly a version; anything else (latest, a sha tag, nothing, an unreadable
 # or malformed answer) gives `previous=` and, for a failed read, a ::warning::. Never fails the job over the read:
-# the previous version only decides whether a "left" line is written afterwards.
+# the tag is only a hint for scripts/record-left.sh, which decides from the Releases which version was really live (a
+# failed deploy sets this tag too, so it can name a version that never ran).
 #
 # Environment: UUID, BEARER, CFID, CFSEC; COOLIFY_API (default the public Access-gated endpoint; tests use a stub).
 # The response body is never printed: it embeds the application, env included.

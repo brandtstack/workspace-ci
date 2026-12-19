@@ -58,6 +58,16 @@ if argv[:1] == ["api"]:
     if ans:
         print(ans)
     sys.exit(0)
+if argv[:2] == ["release", "list"]:
+    # `gh release list --json tagName --limit N -q .[].tagName`: the newest first, which here is the reverse of the
+    # store's insertion order. "fail": ["list"] fails it.
+    save()
+    if "list" in state.get("fail", []):
+        sys.stderr.write("HTTP 500: fake failure\n")
+        sys.exit(1)
+    for t in list(rel)[::-1][: int(argv[argv.index("--limit") + 1]) if "--limit" in argv else None]:
+        print(t)
+    sys.exit(0)
 if argv[:1] == ["release"] and len(argv) >= 3:
     sub, tag = argv[1], argv[2]
     if sub in state.get("fail_once", []):
@@ -91,6 +101,11 @@ if argv[:1] == ["release"] and len(argv) >= 3:
         if tag not in rel:
             save()
             sys.exit(1)
+        if state.get("lose_edit", 0) > 0:
+            # "lose_edit": N. The first N edits succeed and change nothing: another job's write replaced them.
+            state["lose_edit"] -= 1
+            save()
+            sys.exit(0)
         if "--notes-file" in argv:
             rel[tag]["body"] = notes()
         if "--latest" in argv:

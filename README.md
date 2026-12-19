@@ -346,7 +346,7 @@ and the tag pushed, so a refused or mismatched sync leaves nothing minted and a 
 `build.yml` may instead carry an `environments` map with a `test` and/or a `prod` entry, each with a
 `coolify-app` (one uuid) and a `deploy` of `auto` or `manual`; it is exclusive with `coolify-app`. An `auto`
 environment is deployed by the release on merge; a `manual` environment is deployed only on demand. `prod` may
-also carry a `window` (`days` like `sat` or `mon-fri`, `from` and `to` as quoted 24-hour `HH:MM`, and `tz`), a
+also carry a `window` (`days` like `sat` or `mon-fri`, `from` and `to` as quoted 24-hour `HH:MM` with `from` earlier than `to`, and `tz`), a
 time range in which an on-demand deploy is refused unless forced. The reader emits the map as the
 `environments` output: one line of JSON, `test` before `prod`, empty when the key is absent.
 
@@ -417,9 +417,26 @@ the Release of that version. The lines, oldest first, above the generated notes:
 
 - `⏳ prod deploying` while it runs, then in its place `✅ prod <time>`, or `❌ prod deploy failed <time> (<stage>)`
   with the stage the deploy stopped at, or `⏸ prod superseded by <tag>` when a newer deploy took over
-- `↩ left prod <time> (now vX.Y.Z)` on the Release of the version that was running before, when it was a different
-  version and has a Release
+- `↩ left prod <time> (now vX.Y.Z)` on the Release of the version that was live in `prod` before, after an `ok`
+  deploy of a different version. It is chosen from the Releases, not from the app's configured image tag (a failed
+  deploy sets that tag too): a Release is live when it has a `✅ prod ...` line (for `prod` also the older
+  `✅ live in production` line) with no `↩ left prod ...` line after it. Nothing live besides the new version means no
+  line. If more than one Release is live (earlier lines were lost), each gets one
 - a successful `prod` deploy also makes that Release the Latest one
+
+A cancelled run records itself: the deploy step catches the cancel and writes `❌ prod deploy failed <time> (cancelled)`
+in place of the `⏳` line (and ends the Deployment as `failure`). A `⏳` line left behind some other way (a runner that
+died) is replaced by the next deploy's own line, never duplicated, and an outcome removes every `⏳` line of its
+environment. Two jobs editing one Release at once can lose a line, so each write is read back and redone, up to three
+tries, until it is there. A body saved through GitHub's web editor (CRLF line ends) is read the same way.
+
+The version check in the deploy script compares the app's configured image tag, which the script itself just set, so
+it only catches a change made from outside. What proves the new image is the one running is Coolify's own rule that a
+deployment ends `failed` when the new container does not pass its health check (the old container keeps serving),
+plus the script's health check of the app after the deployment.
+
+Deploys of one environment run one at a time. GitHub keeps one running and one pending run per concurrency group, so a
+third request cancels the pending second: the latest request wins and the cancelled one never starts, which is meant.
 
 Every deploy is also a GitHub Deployment on the repository, in the environment `test` or `production`: `in_progress`
 while it runs, then `success` or `failure`. Rolling back is deploying an older version: the same lines are written
@@ -429,7 +446,8 @@ The `window` on `prod` is a time range in which an on-demand `prod` deploy is re
 the error, unless `force` is set. `days` is a day or an inclusive range such as `mon-fri`, and a range may wrap
 (`fri-mon`); `from` is inclusive and `to` is exclusive, in the window's `tz`. The window never applies to `auto`, which
 is what a merge does. A `tz` the runner does not know counts as inside, so only `force` gets past it. A window that
-runs past midnight (`from` later than `to`) matches nothing: split it over two days.
+runs past midnight is refused by the contract (`from` must be earlier than `to`): split it in two. `to` may be `24:00`,
+the end of the day.
 
 Rolling back across a port change (an app's first contract release moved it to 80) is not a plain tag
 swap: PATCH `ports_exposes` and the health check back to the old values first.

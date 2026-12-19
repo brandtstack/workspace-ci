@@ -19,6 +19,7 @@ def uuiderr($label): "\($label): \(.) is not a Coolify uuid (8-64 lowercase lett
 def envnames: ["test","prod"];
 def okdays: "\\A(mon|tue|wed|thu|fri|sat|sun)(-(mon|tue|wed|thu|fri|sat|sun))?\\z";
 def oktime: "\\A([01][0-9]|2[0-3]):[0-5][0-9]\\z";
+def oktimeto: "\\A(([01][0-9]|2[0-3]):[0-5][0-9]|24:00)\\z";
 def bools: ["prisma","dotenvx","integration","private-registry","migrate","skip-image-checks","allow-root-image"];
 
 . as $c
@@ -119,9 +120,14 @@ def bools: ["prisma","dotenvx","integration","private-registry","migrate","skip-
                            else empty end),
                           (("from","to") as $k
                             | if ($w | has($k) | not) then "\($p).window.\($k): required"
-                              elif ($w[$k] | isstr | not) or ($w[$k] | test(oktime) | not)
+                              elif ($w[$k] | isstr | not) or ($w[$k] | test(if $k == "to" then oktimeto else oktime end) | not)
                                 then "\($p).window.\($k): must be a 24-hour time like 08:00 (quote it)"
                               else empty end),
+                          # HH:MM compares as a string; an overnight window (from later than to) would match nothing
+                          (if ($w.from | isstr) and ($w.to | isstr) and ($w.from | test(oktime)) and ($w.to | test(oktimeto))
+                              and ($w.from >= $w.to)
+                           then "\($p).window: from must be earlier than to (split an overnight window in two)"
+                           else empty end),
                           (if ($w | has("tz") | not) then "\($p).window.tz: required"
                            elif ($w.tz | nonempty | not) then "\($p).window.tz: must be a non-empty string"
                            else empty end))

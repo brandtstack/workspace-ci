@@ -85,7 +85,7 @@
       "properties": {
         "days": { "type": "string", "pattern": "^(mon|tue|wed|thu|fri|sat|sun)(-(mon|tue|wed|thu|fri|sat|sun))?$", "description": "A lower-case day or range, like sat or mon-fri." },
         "from": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
-        "to": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "to": { "type": "string", "pattern": "^(([01][0-9]|2[0-3]):[0-5][0-9]|24:00)$", "description": "Later than from; 24:00 is the end of the day. A window cannot run past midnight: split it in two." },
         "tz": { "type": "string", "minLength": 1, "description": "A time zone name; not checked against a time zone database." }
       },
       "description": "prod only. A time range in which an on-demand deploy is refused unless forced."

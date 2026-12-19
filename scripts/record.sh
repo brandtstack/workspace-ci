@@ -12,9 +12,16 @@
 #   left       "↩ left ENV <ts> (now DETAIL)"          (DETAIL: the version that replaced it)
 #   superseded "⏸ ENV superseded by DETAIL"            (DETAIL: the tag now on the app)
 #
-# The only replacement: ok, failed and superseded replace that env's own "⏳ ENV deploying" line in place when one
-# exists (else they append). Nothing else is ever replaced or removed; legacy lines such as "✅ live in production"
-# are part of the block and never touched.
+# Replacement: pending replaces an existing "⏳ ENV deploying" line of the same env in place (a cancelled run leaves
+# one behind; a second is never added). ok, failed and superseded replace the FIRST such line in place and remove any
+# further "⏳ ENV deploying" lines of that env. Nothing else is ever replaced or removed; legacy lines such as
+# "✅ live in production" are part of the block and never touched. A carriage return at the end of a state-block line
+# (a body saved through the web editor has CRLF line ends) is dropped when reading; lines are written with LF.
+#
+# The edit is an unlocked read-modify-write, so after writing, the body is read again: the line must be there, and for
+# an outcome no "⏳ ENV deploying" line of that env may remain. If not (another job edited the same Release at the
+# same moment), the whole read-modify-write is redone, up to 3 attempts, RECORD_RETRY_SLEEP seconds apart (default 2).
+# After the last attempt the script fails with an error; callers turn that into a warning where appropriate.
 #
 # --deployments (off by default; needs a token with deployments: write) mirrors the outcome as a GitHub Deployment:
 # pending creates one for the tag and prints "deployment_id=<n>"; pass that back as --deployment-id on the later
@@ -55,6 +62,36 @@ if [ "$kind" = ok ] && [ "$env_name" = prod ]; then latest="--latest"; fi
 
 T="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/record.XXXXXX")"
 trap 'rm -rf "$T"' EXIT
+RETRY_SLEEP="${RECORD_RETRY_SLEEP:-2}"
+MARKS='^(⏳|✅|❌|❔|⏸|↩)'
+pend="⏳ ${env_name} deploying"
+
+# load_block FILE: lines[] = the file's lines with trailing blank lines dropped; end = length of the state block,
+# whose lines lose a trailing carriage return.
+load_block() {
+  awk 'NF{for(;n>0;n--)print "";print;next}{n++}' "$1" > "$1.trim"
+  mapfile -t lines < "$1.trim"
+  n=${#lines[@]}
+  end=0
+  while [ "$end" -lt "$n" ] && [[ "${lines[$end]}" =~ $MARKS ]]; do
+    lines[$end]="${lines[$end]%$'\r'}"
+    end=$((end + 1))
+  done
+}
+
+# landed: is the body now in GitHub's hands the way this call meant it?
+landed() {
+  gh release view "$VER" --json body -q .body > "$T/check.md" 2>/dev/null || return 1
+  load_block "$T/check.md"
+  local i seen=0 pends=0
+  for ((i = 0; i < end; i++)); do
+    if [ "${lines[$i]}" = "$line" ]; then seen=1; fi
+    if [ "${lines[$i]}" = "$pend" ]; then pends=$((pends + 1)); fi
+  done
+  [ "$seen" -eq 1 ] || return 1
+  case "$kind" in ok|failed|superseded) [ "$pends" -eq 0 ] || return 1 ;; esac
+  return 0
+}
 
 if ! gh release view "$VER" --json body -q .body > "$T/raw.md" 2>/dev/null; then
   # No Release yet: make it, the way the legacy state writer does, with the line as its first line.
@@ -63,27 +100,39 @@ if ! gh release view "$VER" --json body -q .body > "$T/raw.md" 2>/dev/null; then
   if [ -n "$latest" ]; then gh release edit "$VER" "$latest"; fi
   echo "Release ${VER} (created): ${line}"
 else
-  # gh adds a trailing newline; drop trailing blank lines so edits never accumulate them
-  awk 'NF{for(;n>0;n--)print "";print;next}{n++}' "$T/raw.md" > "$T/body.md"
-  mapfile -t lines < "$T/body.md"
-  n=${#lines[@]}
-  end=0   # lines[0..end) are the state block
-  while [ "$end" -lt "$n" ] && [[ "${lines[$end]}" =~ ^(⏳|✅|❌|❔|⏸|↩) ]]; do end=$((end + 1)); done
-  replace=-1
-  case "$kind" in
-    ok|failed|superseded)
+  attempt=1
+  while :; do
+    load_block "$T/raw.md"
+    replace=-1
+    case "$kind" in
+      pending|ok|failed|superseded)
+        for ((i = 0; i < end; i++)); do
+          if [ "${lines[$i]}" = "$pend" ]; then replace=$i; break; fi
+        done ;;
+    esac
+    {
       for ((i = 0; i < end; i++)); do
-        if [ "${lines[$i]}" = "⏳ ${env_name} deploying" ]; then replace=$i; break; fi
-      done ;;
-  esac
-  {
-    for ((i = 0; i < end; i++)); do
-      if [ "$i" -eq "$replace" ]; then printf '%s\n' "$line"; else printf '%s\n' "${lines[$i]}"; fi
-    done
-    if [ "$replace" -lt 0 ]; then printf '%s\n' "$line"; fi
-    for ((i = end; i < n; i++)); do printf '%s\n' "${lines[$i]}"; done
-  } > "$T/new.md"
-  gh release edit "$VER" --notes-file "$T/new.md" ${latest:+"$latest"}
+        if [ "$i" -eq "$replace" ]; then
+          printf '%s\n' "$line"
+        elif [ "$replace" -ge 0 ] && [ "${lines[$i]}" = "$pend" ]; then
+          :   # a further stale pending line of this env: dropped
+        else
+          printf '%s\n' "${lines[$i]}"
+        fi
+      done
+      if [ "$replace" -lt 0 ]; then printf '%s\n' "$line"; fi
+      for ((i = end; i < n; i++)); do printf '%s\n' "${lines[$i]}"; done
+    } > "$T/new.md"
+    if gh release edit "$VER" --notes-file "$T/new.md" ${latest:+"$latest"} && landed; then break; fi
+    if [ "$attempt" -ge 3 ]; then
+      echo "record.sh: the line did not land on Release ${VER} after ${attempt} attempts (another edit kept replacing it)" >&2
+      exit 1
+    fi
+    echo "record.sh: the edit of Release ${VER} did not hold; trying again" >&2
+    attempt=$((attempt + 1))
+    sleep "$RETRY_SLEEP"
+    gh release view "$VER" --json body -q .body > "$T/raw.md" 2>/dev/null || { echo "record.sh: could not read Release ${VER}" >&2; exit 1; }
+  done
   echo "Release ${VER}: ${line}"
 fi
 

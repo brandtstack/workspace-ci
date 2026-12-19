@@ -75,6 +75,10 @@ EXPECTED = {
         family="spa", dockerfile=dockerfile("spa"), node="24",
         environments='[{"name":"prod","coolify-app":"envprod0uuid0bbbb","deploy":"manual",'
                      '"window":{"days":"sat","from":"00:00","to":"23:59","tz":"UTC"}}]'),
+    "ok-environments-window-to-24": base(
+        family="spa", dockerfile=dockerfile("spa"), node="24",
+        environments='[{"name":"prod","coolify-app":"envprod0uuid0bbbb","deploy":"manual",'
+                     '"window":{"days":"mon-fri","from":"08:00","to":"24:00","tz":"UTC"}}]'),
 }
 
 

@@ -9,8 +9,8 @@ name: promote
 # Two jobs. `plan` runs every guard before any Coolify call: the contract has environments, the version is a tag with
 # a Release, the environment exists, and (for a named environment only, never auto) the deploy window. `deploy` is a
 # matrix over the planned environments, one at a time, test before prod, stopping at the first failure. Each deploy
-# reads the version the app runs now, syncs the app's port and health check from the contract, deploys and waits
-# (scripts/deploy-env.sh), and then writes "left" on the Release of the version it replaced.
+# reads the app's configured tag, syncs the app's port and health check from the contract, deploys and waits
+# (scripts/deploy-env.sh), and then writes "left" on the Release of the version that was live (scripts/record-left.sh).
 #
 # Every deploy is also a GitHub Deployment (test / production), made through the API by scripts/record.sh: that needs
 # `deployments: write`, which is why this is a separate workflow and release.yml never asks for it. No workflow-level
@@ -192,6 +192,8 @@ jobs:
       max-parallel: 1         # test before prod
       fail-fast: true         # a failed test deploy stops prod
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    # One deploy per environment at a time. GitHub keeps one running and one pending run per group, so a third
+    # request cancels the pending second: the latest request wins, and the superseded one never starts.
     concurrency:
       group: promote-${{ github.repository }}-${{ matrix.name }}
       cancel-in-progress: false
@@ -271,7 +273,8 @@ jobs:
         run: bash "$RUNNER_TEMP/ws-ci/scripts/deploy-env.sh" --uuid "$UUID" --version "$VERSION" --env "$ENV_NAME" --repo "$GITHUB_REPOSITORY" --deployments
 
       # Runs only after a successful deploy (no always()), and only for a deploy that was not superseded.
-      # A failure to write the line is a warning: the deploy stands.
+      # Which Release was live is read off the Releases (scripts/record-left.sh), not off the app's configured tag,
+      # which a failed deploy sets too. A failure to write the line is a warning: the deploy stands.
       - name: Record the version that was left
         env:
           GH_TOKEN: ${{ github.token }}
@@ -283,8 +286,4 @@ jobs:
         run: |
           set -uo pipefail
           [ "${OUTCOME:-}" = ok ] || { echo "nothing to record: this deploy did not end as ok"; exit 0; }
-          [[ "${PREVIOUS:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "no previous version known; no 'left' line"; exit 0; }
-          [ "$PREVIOUS" != "$VERSION" ] || { echo "${VERSION} was redeployed; no 'left' line"; exit 0; }
-          gh release view "$PREVIOUS" >/dev/null 2>&1 || { echo "::notice::${PREVIOUS} has no Release; no 'left' line"; exit 0; }
-          bash "$RUNNER_TEMP/ws-ci/scripts/record.sh" --repo "$GITHUB_REPOSITORY" left "$ENV_NAME" "$PREVIOUS" "$VERSION" \
-            || echo "::warning::could not write the 'left' line on ${PREVIOUS}; the deploy stands"
+          bash "$RUNNER_TEMP/ws-ci/scripts/record-left.sh" "$ENV_NAME" "$VERSION" "${PREVIOUS:-}"

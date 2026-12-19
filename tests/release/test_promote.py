@@ -103,7 +103,7 @@ class Scenario:
         self.env = {"PATH": bindir + os.pathsep + os.environ["PATH"], "HOME": b, "ARGV_LOG": self.argv_log, "FAKE_GH_STATE": self.state,
                     "RUNNER_TEMP": self.rt, "GITHUB_WORKSPACE": self.repo, "GITHUB_REPOSITORY": "owner/repo", "GH_REPO": "owner/repo",
                     "GH_TOKEN": FX["GH_TOKEN"], "BEARER": FX["BEARER"], "CFID": FX["CFID"], "CFSEC": FX["CFSEC"],
-                    "COOLIFY_API": "http://127.0.0.1:%d/api/v1" % port, "POLL_INTERVAL": "0", "POLL_TIMEOUT": "5"}
+                    "COOLIFY_API": "http://127.0.0.1:%d/api/v1" % port, "POLL_INTERVAL": "0", "POLL_TIMEOUT": "5", "RECORD_RETRY_SLEEP": "0"}
 
     def close(self):
         shutil.rmtree(self.base)
@@ -180,6 +180,9 @@ def rows(port):
         ("the zone decides: the same instant is inside the Oslo window", WIN, ep(*MON, 8, 30), 0),
         ("the day is the zone's day: Sunday 23:30 UTC is Monday 00:30 in Oslo", dict(WIN, days="mon", **{"from": "00:00", "to": "23:59"}), ep(2026, 12, 20, 23, 30, "UTC"), 0),
         ("the day is the zone's day: the same instant is Sunday in UTC", dict(WIN, days="mon", tz="UTC", **{"from": "00:00", "to": "23:59"}), ep(2026, 12, 20, 23, 30, "UTC"), 1),
+        ("to 24:00 is the end of the day: 23:59 is inside", dict(WIN, **{"to": "24:00"}), ep(*MON, 23, 59), 0),
+        ("to 24:00: the from boundary still applies (07:59 is outside)", dict(WIN, **{"to": "24:00"}), ep(*MON, 7, 59), 1),
+        ("to 24:00: midday is inside", dict(WIN, **{"to": "24:00"}), ep(*MON, 12, 0), 0),
     ]
     for label, w, now, want in cases:
         r = inw(w, now)
@@ -297,7 +300,10 @@ def rows(port):
     ok_script = {"deployments": [(200, "in_progress"), (200, "finished")], "app_override": {"status": "running:healthy"}}
 
     def deploy_run(env_name="prod", target=VER, previous=OLD, releases=None, script=None, fam="spa", tool="node"):
-        rel = releases if releases is not None else {t: {"body": "notes\n", "latest": t == previous} for t in (target, previous) if t}
+        # the version that was running carries the line a successful deploy of it wrote
+        rel = releases if releases is not None else {
+            t: {"body": ("✅ %s 2026-12-18T10:00Z\nnotes\n" % env_name) if t == previous else "notes\n", "latest": t == previous}
+            for t in (target, previous) if t}
         sc = dict(ok_script, app_tag_initial=previous or "v0.0.1")
         sc.update(script or {})
         s = Scenario(port, releases=rel, script=sc)
@@ -350,8 +356,8 @@ def rows(port):
         res["deploy"]["rc"] == 0 and any(l.startswith("✅ prod ") for l in lines(f)) and not any("↩" in x["body"] for x in f["rel"].values()), json.dumps(f["rel"]))
 
     res = deploy_run(script={"app_override": {"status": "running:healthy"}, "app_tag_initial": "latest"})
-    add("a running tag that is not a version (latest) is not recorded as previous: no left line",
-        res["prev"]["outputs"].get("previous", "") == "" and not any("↩" in x["body"] for x in res["left"]["rel"].values()), json.dumps(res["prev"]["outputs"]))
+    add("a running tag that is not a version (latest) is not recorded as previous; the left line still goes on the Release that is live",
+        res["prev"]["outputs"].get("previous", "") == "" and "↩ left prod" in res["left"]["rel"][OLD]["body"] and not any("↩" in x["body"] for x in [res["left"]["rel"][VER]]), json.dumps(res["prev"]["outputs"]))
     res = deploy_run(releases={VER: {"body": "notes\n", "latest": False}})
     add("the previous version has no Release: no left line, no new Release made for it, the deploy stands",
         res["left"]["rc"] == 0 and OLD not in res["left"]["rel"] and any(l.startswith("✅ prod ") for l in lines(res["left"])), json.dumps(res["left"]["rel"]) + res["left"]["out"])
@@ -383,7 +389,7 @@ def rows(port):
             d["rc"] == 0 and "::warning::" in d["out"] and any(l.startswith("✅ prod ") for l in lines(d)), d["out"] + json.dumps(d["rel"]))
     finally:
         s2.close()
-    s3 = Scenario(port, releases={VER: {"body": "notes\n", "latest": False}, OLD: {"body": "notes\n", "latest": True}}, extra_state={"fail": ["edit"]})
+    s3 = Scenario(port, releases={VER: {"body": "notes\n", "latest": False}, OLD: {"body": "✅ prod 2026-12-18T10:00Z\nnotes\n", "latest": True}}, extra_state={"fail": ["edit"]})
     try:
         e = {"UUID": PROD_UUID, "ENV_NAME": "prod", "VERSION": VER, "PREVIOUS": OLD, "OUTCOME": "ok"}
         lf = s3.run("deploy", LEFT, e)
@@ -391,7 +397,7 @@ def rows(port):
             lf["rc"] == 0 and "::warning::" in lf["out"], lf["out"])
     finally:
         s3.close()
-    s4 = Scenario(port, releases={VER: {"body": "notes\n", "latest": False}, OLD: {"body": "notes\n", "latest": True}})
+    s4 = Scenario(port, releases={VER: {"body": "notes\n", "latest": False}, OLD: {"body": "✅ prod 2026-12-18T10:00Z\nnotes\n", "latest": True}})
     try:
         e = {"UUID": PROD_UUID, "ENV_NAME": "prod", "VERSION": VER, "PREVIOUS": OLD}
         for oc in ("", "superseded"):
@@ -399,6 +405,59 @@ def rows(port):
             add("left step: outcome %r writes nothing" % oc, lf["rc"] == 0 and not [c for c in lf["calls"] if c[:2] == ["release", "edit"]], lf["out"])
     finally:
         s4.close()
+
+    # ---- which Release gets the 'left' line: read off the Releases, not off the app's configured tag ----
+    V1, V2, V3 = "v1.0.0", "v1.1.0", "v1.2.0"
+    LIVE = lambda env_name, extra="": "✅ %s 2026-12-1%sT10:00Z\n" % (env_name, extra or "0")
+
+    def left_run(releases, new, previous="", env_name="prod", outcome="ok", extra_state=None):
+        sc = Scenario(port, releases=releases, extra_state=extra_state)
+        try:
+            return sc.run("deploy", LEFT, {"UUID": PROD_UUID, "ENV_NAME": env_name, "VERSION": new, "PREVIOUS": previous, "OUTCOME": outcome})
+        finally:
+            sc.close()
+
+    def left_on(r):
+        return sorted(t for t, v in r["rel"].items() if "↩ left" in v["body"])
+
+    rels = {V1: {"body": LIVE("prod") + "notes\n", "latest": False},
+            V2: {"body": "❌ prod deploy failed 2026-12-11T10:00Z (deploying)\nnotes\n", "latest": False},
+            V3: {"body": "notes\n", "latest": True}}
+    r = left_run(rels, V3, previous=V2)
+    add("a failed v2 then v3: the configured tag is v2, but the left line goes on v1, the version that was live",
+        r["rc"] == 0 and left_on(r) == [V1] and re.search("↩ left prod " + ts + r" \(now " + V3 + r"\)", r["rel"][V1]["body"]), json.dumps(r["rel"]) + r["out"])
+    r = left_run(rels, V3, previous="")
+    add("no previous known (unreadable app record): the Releases are scanned, v1 still gets the line", left_on(r) == [V1], json.dumps(r["rel"]) + r["out"])
+    r = left_run(dict(rels, **{V3: {"body": "notes\n", "latest": False}}), V1, previous=V2)
+    add("redeploying v1 after a failed v2: nothing is marked (v1 is the new version, v2 never ran), a notice, exit 0",
+        r["rc"] == 0 and left_on(r) == [] and "::notice::" in r["out"] and not [c for c in r["calls"] if c[:2] == ["release", "edit"]], json.dumps(r["rel"]) + r["out"])
+    r = left_run({V1: {"body": LIVE("prod") + "notes\n", "latest": False}, V2: {"body": "notes\n", "latest": True}}, V2, previous=V1)
+    add("the previous tag is live: it is marked, and only it", left_on(r) == [V1], json.dumps(r["rel"]))
+    done = LIVE("prod") + "↩ left prod 2026-12-12T10:00Z (now v1.1.0)\nnotes\n"
+    r = left_run({V1: {"body": done, "latest": False}, V2: {"body": LIVE("prod", "2") + "notes\n", "latest": False}, V3: {"body": "notes\n", "latest": True}}, V3, previous=V1)
+    add("a Release already marked left is not marked again (v1 is skipped, the scan finds v2)",
+        left_on(r) == [V1, V2] and r["rel"][V1]["body"] == done and "↩ left" in r["rel"][V2]["body"], json.dumps(r["rel"]) + r["out"])
+    legacy = "✅ live in production 2026-12-02T17:03:15Z\nnotes\n"
+    r = left_run({V1: {"body": legacy, "latest": False}, V2: {"body": "notes\n", "latest": True}}, V2, previous=V1)
+    add("the legacy '✅ live in production' line counts for prod", left_on(r) == [V1], json.dumps(r["rel"]) + r["out"])
+    r = left_run({V1: {"body": legacy, "latest": False}, V2: {"body": "notes\n", "latest": True}}, V2, previous=V1, env_name="test")
+    add("the legacy '✅ live in production' line does not count for test", left_on(r) == [] and "::notice::" in r["out"], json.dumps(r["rel"]) + r["out"])
+    r = left_run({V1: {"body": LIVE("test") + "notes\n", "latest": False}, V2: {"body": "notes\n", "latest": True}}, V2, previous=V1)
+    add("a ✅ test line does not make a Release live in prod", left_on(r) == [], json.dumps(r["rel"]) + r["out"])
+    r = left_run({V1: {"body": "✅ prod 2026-12-10T10:00Z\r\nnotes\r\n", "latest": False}, V2: {"body": "notes\n", "latest": True}}, V2, previous=V1)
+    add("a CRLF body is read: v1 is live", left_on(r) == [V1], json.dumps(r["rel"]) + r["out"])
+    r = left_run({V1: {"body": LIVE("prod", "0") + "↩ left prod 2026-12-11T10:00Z (now v9.9.9)\n" + LIVE("prod", "5") + "notes\n", "latest": False},
+                  V2: {"body": "notes\n", "latest": True}}, V2, previous=V1)
+    add("a ✅ after an earlier ↩ makes the Release live again", left_on(r) == [V1] and r["rel"][V1]["body"].count("↩ left") == 2, json.dumps(r["rel"]))
+    r = left_run({V1: {"body": LIVE("prod") + "notes\n", "latest": False}, V2: {"body": LIVE("prod", "2") + "notes\n", "latest": False},
+                  V3: {"body": "notes\n", "latest": True}}, V3, previous="v1.9.9")
+    add("two Releases live (earlier lines were lost): both are marked", left_on(r) == [V1, V2], json.dumps(r["rel"]) + r["out"])
+    r = left_run({V1: {"body": LIVE("prod") + "notes\n", "latest": False}, V2: {"body": LIVE("prod", "2") + "notes\n", "latest": True}}, V2, previous=V1)
+    add("the new version itself is never marked", "↩" not in r["rel"][V2]["body"], json.dumps(r["rel"]))
+    r = left_run({V1: {"body": LIVE("prod") + "notes\n", "latest": False}, V2: {"body": "notes\n", "latest": True}}, V2, previous=V1, extra_state={"fail": ["list"]}, outcome="ok")
+    add("the previous tag is live, so the Release list is never needed", left_on(r) == [V1], r["out"])
+    r = left_run({V1: {"body": LIVE("prod") + "notes\n", "latest": False}, V2: {"body": "notes\n", "latest": True}}, V2, previous="", extra_state={"fail": ["list"]})
+    add("an unlistable Release list is a warning, exit 0, nothing written", r["rc"] == 0 and "::warning::" in r["out"] and left_on(r) == [], r["out"])
 
     # ---- the target check, the secrets and the no-leak property ----
     s5 = Scenario(port)

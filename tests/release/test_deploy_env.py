@@ -36,7 +36,7 @@ class Rec(tr.Stub):
         Rec.reqs.append((self.command, self.path.split("?")[0] + ("?" + self.path.split("?")[1] if "?" in self.path else "")))
 
 
-def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=None, extra_state=None):
+def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=None, extra_state=None, cancel_after_polls=None):
     tr.Stub.script, tr.Stub.polls, tr.Stub.app, tr.Stub.patches = dict(script or {}), 0, {}, []
     Rec.reqs = []
     base = tempfile.mkdtemp()
@@ -61,11 +61,33 @@ def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=N
         e = {"PATH": bindir + os.pathsep + os.environ["PATH"], "HOME": base, "ARGV_LOG": argv_log,
              "FAKE_GH_STATE": state, "RUNNER_TEMP": rt, "GITHUB_OUTPUT": out_file,
              "GH_TOKEN": FX["GH_TOKEN"], "BEARER": FX["BEARER"], "CFID": FX["CFID"], "CFSEC": FX["CFSEC"],
-             "COOLIFY_API": "http://127.0.0.1:%d/api/v1" % port, "POLL_INTERVAL": "0", "POLL_TIMEOUT": "5"}
+             "COOLIFY_API": "http://127.0.0.1:%d/api/v1" % port, "POLL_INTERVAL": "0", "POLL_TIMEOUT": "5",
+             "RECORD_RETRY_SLEEP": "0"}
         e.update(env or {})
         e = {k: v for k, v in e.items() if v is not None}
-        r = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", script_path, *argv],
-                           env=e, capture_output=True, text=True, cwd=base, timeout=60)
+        cmd = ["bash", "--noprofile", "--norc", "-eo", "pipefail", script_path, *argv]
+        if cancel_after_polls is None:
+            r = subprocess.run(cmd, env=e, capture_output=True, text=True, cwd=base, timeout=60)
+        else:
+            # What a GitHub cancel does: SIGINT, then SIGTERM, once the script is waiting between polls.
+            import signal
+            import time
+            pr = subprocess.Popen(cmd, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=base)
+            t0 = time.time()
+            while tr.Stub.polls < cancel_after_polls and time.time() - t0 < 30 and pr.poll() is None:
+                time.sleep(0.05)
+            time.sleep(0.3)
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                if pr.poll() is None:
+                    os.kill(pr.pid, sig)
+                    time.sleep(0.05)
+            try:
+                o, _ = pr.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                pr.kill()
+                o, _ = pr.communicate()
+                o += "\n[test: the script did not exit after SIGINT and SIGTERM]"
+            r = subprocess.CompletedProcess(cmd, pr.returncode, o, "")
         st = json.load(open(state))
         return {"rc": r.returncode, "stdout": r.stdout, "out": r.stdout + r.stderr, "calls": st["calls"],
                 "rel": st["releases"], "dep": st.get("dep_calls", []), "reqs": list(Rec.reqs),
@@ -161,6 +183,36 @@ def rows(port):
     for bad in (("ok", "dev"), ("nope", "prod")):
         r = run(port, [*bad, VER], script_path=RECORD, env={"GH_REPO": "owner/repo"})
         add("record.sh refuses %s" % (bad,), r["rc"] == 2 and not r["calls"], r["out"])
+
+    # ---- record.sh: stale pending lines, CRLF, lost edits ----
+    r = record(port, "pending", "test", VER, releases=rel("⏳ test deploying\n" + NOTES))
+    add("stale pending then pending: one ⏳ test line, not two",
+        [l for l in lines(r) if l.startswith("⏳")] == ["⏳ test deploying"] and len(lines(r)) == 1 + len(NOTES.strip().split("\n")), body(r))
+    r = record(port, "pending", "test", VER, releases=rel("⏳ prod deploying\n⏳ test deploying\n" + NOTES))
+    add("pending replaces the test line in place and leaves the prod one", lines(r)[:2] == ["⏳ prod deploying", "⏳ test deploying"] and len(lines(r)) == 2 + len(NOTES.strip().split("\n")), body(r))
+    for kind in ("ok", "failed", "superseded"):
+        r = record(port, kind, "test", VER, "x", releases=rel("⏳ test deploying\n⏳ test deploying\n" + NOTES))
+        marked = [l for l in lines(r) if l.startswith(STATE_MARKS)]
+        add("two stale pending lines then %s: only the outcome is left" % kind, len(marked) == 1 and not marked[0].startswith("⏳"), body(r))
+    r = record(port, "ok", "test", VER, releases=rel("⏳ test deploying\n⏳ prod deploying\n⏳ test deploying\n" + NOTES))
+    marked = [l for l in lines(r) if l.startswith(STATE_MARKS)]
+    add("further stale lines of the env are removed, another env's pending stays",
+        len(marked) == 2 and re.fullmatch("✅ test " + ts, marked[0]) and marked[1] == "⏳ prod deploying", body(r))
+    crlf = "✅ prod 2026-12-19T10:00Z\r\n⏳ test deploying\r\n" + NOTES.replace("\n", "\r\n")
+    r = record(port, "ok", "test", VER, releases=rel(crlf))
+    marked = [l for l in lines(r) if l.startswith(STATE_MARKS)]
+    add("a CRLF body: the ⏳ line is matched and replaced, the state block is written with LF",
+        len(marked) == 2 and marked[0] == "✅ prod 2026-12-19T10:00Z" and re.fullmatch("✅ test " + ts, marked[1])
+        and "\r" not in "\n".join(body(r).split("\n")[:2]), repr(body(r)))
+    r = record(port, "pending", "test", VER, releases=rel("⏳ test deploying\r\n" + NOTES))
+    add("a CRLF body: pending finds its stale line", [l for l in lines(r) if l.startswith("⏳")] == ["⏳ test deploying"], repr(body(r)))
+    r = record(port, "ok", "test", VER, releases=rel("⏳ test deploying\n" + NOTES), extra_state={"lose_edit": 1})
+    add("a lost edit (another job's write replaced it) is redone: the second attempt lands",
+        r["rc"] == 0 and re.fullmatch("✅ test " + ts, lines(r)[0]) and "⏳" not in body(r)
+        and len([c for c in r["calls"] if c[:2] == ["release", "edit"]]) == 2, body(r) + r["out"])
+    r = record(port, "ok", "test", VER, releases=rel("⏳ test deploying\n" + NOTES), extra_state={"lose_edit": 9})
+    add("edits that keep being lost: three attempts, then a clear error and a non-zero exit",
+        r["rc"] != 0 and len([c for c in r["calls"] if c[:2] == ["release", "edit"]]) == 3 and "did not land" in r["out"], r["out"])
 
     # ---- record.sh --deployments ----
     r = record(port, "pending", "prod", VER, extra=["--deployments"], releases=rel(NOTES))
@@ -287,6 +339,19 @@ def rows(port):
     add("missing Coolify secrets: exit 1 before any call, stage=queued last", r["rc"] == 1 and not r["reqs"] and r["stdout"].rstrip("\n").endswith("stage=queued"), r["out"])
     r = run(port, ["--uuid", "app1uuid", "--version", VER, "--env", "stage", "--repo", "owner/repo"], script_path=DEPLOY)
     add("a bad --env is refused before any call", r["rc"] == 2 and not r["reqs"], r["out"])
+
+    # ---- a cancelled run ----
+    slow = {"deployments": [(200, "in_progress")], "app_override": {"status": "running:healthy"}}
+    r = deploy(port, releases=pend, script=slow, cancel_after_polls=2, env={"POLL_INTERVAL": "30", "POLL_TIMEOUT": "600"})
+    add("cancel during the poll (SIGINT then SIGTERM): exit non-zero at once, ❌ (cancelled) on the Release, no ⏳ left, stage=deploying last",
+        r["rc"] != 0 and re.fullmatch("❌ test deploy failed " + ts + r" \(cancelled\)", lines(r)[0]) and "⏳" not in body(r)
+        and r["stdout"].rstrip("\n").split("\n")[-1] == "stage=deploying" and "outcome=" not in r["output"], str(r["rc"]) + r["out"] + body(r))
+    r = deploy(port, extra=["--deployments"], releases=pend, script=slow, cancel_after_polls=2, env={"POLL_INTERVAL": "30", "POLL_TIMEOUT": "600"})
+    add("cancel with --deployments: the Deployment ends failure",
+        r["rc"] != 0 and [d[1]["state"] for d in r["dep"] if d[0].endswith("/statuses")] == ["in_progress", "failure"], json.dumps(r["dep"]) + r["out"])
+    r = deploy(port, releases=rel("⏳ test deploying\n" + NOTES), script=slow, cancel_after_polls=2, env={"POLL_INTERVAL": "30", "POLL_TIMEOUT": "600"})
+    add("cancel after an earlier cancelled run left a ⏳ line: still one outcome line, no ⏳",
+        len([l for l in lines(r) if l.startswith(STATE_MARKS)]) == 1 and "⏳" not in body(r), body(r))
 
     # ---- the outcome the workflow reads to decide whether to write the "left" line ----
     r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "running:healthy"}})

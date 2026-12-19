@@ -1,0 +1,4 @@
+# expect: environments.prod.window.from: must be a 24-hour time like 08:00 (quote it)
+family: spa
+environments:
+  prod: { coolify-app: envprod0uuid0bbbb, deploy: manual, window: { days: mon-fri, from: '24:00', to: '24:00', tz: UTC } }

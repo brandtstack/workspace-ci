@@ -22,6 +22,11 @@
 # "outcome" is ok or superseded (a caller writes its "left" line only for ok).
 # --deployments: passed to record.sh (mirrors the outcome as a GitHub Deployment).
 #
+# A cancelled run (GitHub sends SIGINT, then SIGTERM, to the step's process group): once the pending line is written
+# and no outcome is recorded yet, a trap records "failed <env> <version> cancelled" (best effort; the Deployment ends
+# failure with --deployments) and exits 1 with "stage=<stage it was in>" as the last line. Waits are `sleep & wait`, so
+# the trap runs at once and does not sit out the sleep.
+#
 # Response bodies can echo env values: only HTTP codes and a sanitised one-line message are ever printed.
 set -euo pipefail
 
@@ -51,7 +56,7 @@ JQ_SAFE='def safe: tostring | .[:300] | gsub("%"; "%25") | gsub("[[:cntrl:]]"; "
 JQ_DOC='def doc: if length == 1 then .[0] else error("not one document") end;'
 
 if [ -z "${BEARER:-}" ] || [ -z "${CFID:-}" ] || [ -z "${CFSEC:-}" ]; then
-  echo "::error::coolify-app-uuid was set but one or more Coolify secrets are missing."
+  echo "::error::one or more Coolify secrets are missing; nothing was deployed."
   echo "::error::Need COOLIFY_TOKEN, CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET."
   echo "stage=queued"
   exit 1
@@ -66,6 +71,10 @@ trap 'rm -rf "$T"' EXIT
 
 # ---- the Release record ----
 dep_id=""
+cur_stage=queued          # the stage now running, for the cancel trap
+pending_started=false     # set just before the pending line is written
+outcome_recorded=false    # set once an ok, failed or superseded line has been written
+sleeper=""
 rec() {   # rec KIND [DETAIL]
   local opts=(--repo "$repo")
   if [ "$deployments" = true ]; then opts+=(--deployments); [ -z "$dep_id" ] || opts+=(--deployment-id "$dep_id"); fi
@@ -77,9 +86,23 @@ rec() {   # rec KIND [DETAIL]
 
 fail() {   # fail STAGE: record, print the stage LAST, exit 1
   rec failed "$1"
+  outcome_recorded=true
   echo "stage=$1"
   exit 1
 }
+
+on_cancel() {
+  trap '' TERM INT   # the second signal of the pair must not cut the record short; children inherit the ignore
+  [ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null || true
+  echo "::warning::cancelled while in stage ${cur_stage}"
+  if [ "$pending_started" = true ] && [ "$outcome_recorded" = false ]; then
+    outcome_recorded=true
+    rec failed cancelled
+  fi
+  echo "stage=${cur_stage}"
+  exit 1
+}
+trap on_cancel TERM INT
 
 msg_of() { jq -rs "$JQ_SAFE$JQ_DOC"'doc | (.message // empty) | strings | safe' "$R" 2>/dev/null || true; }
 
@@ -93,9 +116,11 @@ call() {   # call MAXTIME METHOD URL [BODY]: prints the HTTP code, body goes to 
     ${body:+-H 'Content-Type: application/json' -d "$body"} "$url" 2>/dev/null || echo 000
 }
 
+pending_started=true
 rec pending
 
 # ---- stage queued: APP_VERSION ----
+cur_stage=queued
 # SOURCE_COMMIT is not populated for a dockerimage build pack, so the running version has to be injected explicitly.
 # /envs/bulk, NOT plain PATCH /envs: the plain endpoint only UPDATES and returns 404 "Environment variable not found."
 # when the key does not exist yet, so the very first release of each app would fail. /envs/bulk upserts, verified
@@ -110,6 +135,7 @@ if [ "$code" != "200" ] && [ "$code" != "201" ]; then
   fail queued
 fi
 
+cur_stage=image
 # ---- stage image: why two calls: /deploy accepts a docker_tag input but rejects it unless pull_request_id is also
 # set ("docker_tag requires pull_request_id", DeployController.php), so the tag must be persisted on the application
 # first. A constraint of the API, not a style choice.
@@ -122,6 +148,7 @@ if [ "$code" != "200" ]; then
 fi
 
 # ---- stage queued: the deploy. The only call that touches production. ----
+cur_stage=queued
 code=$(call 30 POST "${API}/deploy?uuid=${uuid}")
 msg=$(jq -rs "$JQ_SAFE$JQ_DOC"'doc | (.message // .deployments[0]?.message // empty) | strings | safe' "$R" 2>/dev/null || true)
 echo "deploy -> ${code}${msg:+: ${msg}}"
@@ -142,6 +169,7 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "deployment_uuid=${DEP}" >> "$GITHUB_O
 # ---- stage deploying: poll until Coolify reports a terminal status. A non-200 poll (Access edge, Coolify
 # restarting) is retried until the timeout. Response bodies are never printed: the deployment record embeds the
 # application, env included.
+cur_stage=deploying
 status=timeout
 deadline=$(( $(date +%s) + POLL_TIMEOUT ))
 while :; do
@@ -158,7 +186,9 @@ while :; do
     echo "deployment poll -> HTTP ${code}, retrying"
   fi
   [ "$(date +%s)" -lt "$deadline" ] || break
-  sleep "$POLL_INTERVAL"
+  sleep "$POLL_INTERVAL" & sleeper=$!
+  wait "$sleeper" || true
+  sleeper=""
 done
 
 echo "deployment ${DEP} ended: ${status}"
@@ -168,6 +198,7 @@ if [ "$status" = "timeout" ]; then
 fi
 
 # ---- the app record: tag (compared raw inside jq; `shown` is for display only) and status ----
+cur_stage=health
 tag_state=none
 shown=""
 health=bad
@@ -197,6 +228,7 @@ case "$tag_state" in
 esac
 if [ "$tag_state" = "moved" ]; then
   rec superseded "${shown:-a newer version}"
+  outcome_recorded=true
   if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "outcome=superseded" >> "$GITHUB_OUTPUT"; fi
   echo "deployment ${DEP} ended '${status}'; the app has moved on to ${shown:-a newer version}"
   exit 0
@@ -206,8 +238,13 @@ if [ "$status" != "finished" ]; then
   fail deploying
 fi
 # Only the Coolify API is asked: the app itself is never contacted.
+# This compares the app's configured image tag, which this script itself set in stage image, so it only catches a
+# change made from outside (a newer deploy, a hand edit). What proves the new image is the one running is Coolify's
+# own rule that a deployment ends `failed` when the new container does not pass its health check (the old container
+# keeps serving), plus the `health` stage below.
 if [ "$tag_state" != same ]; then
   echo "::error::finished, but the app's image tag could not be confirmed as ${VER}."
+  cur_stage=version
   fail version
 fi
 if [ "$health" != ok ]; then
@@ -215,5 +252,6 @@ if [ "$health" != ok ]; then
   fail health
 fi
 rec ok
+outcome_recorded=true
 if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "outcome=ok" >> "$GITHUB_OUTPUT"; fi
 exit 0
