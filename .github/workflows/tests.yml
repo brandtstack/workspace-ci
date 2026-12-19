@@ -26,6 +26,12 @@ jobs:
       - name: Offline tests for release.yml's Release steps
         run: |
           "$RUNNER_TEMP/venv/bin/python" tests/release/test_release.py
+      - name: Offline tests for the deploy and record scripts
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" tests/release/test_deploy_env.py
+      - name: Offline tests for promote.yml and its scripts
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" tests/release/test_promote.py
       - name: Offline tests for app.yml's govulncheck steps
         run: |
           "$RUNNER_TEMP/venv/bin/python" tests/app/test_govulncheck.py
@@ -70,6 +76,18 @@ jobs:
           echo "exit $rc: $err"
           [ "$rc" -eq 1 ] || { echo "::error::expected exit 1 from the reader"; exit 1; }
           case "$err" in *familly*) ;; *) echo "::error::stderr does not name familly"; exit 1 ;; esac
+      - name: Contract reader reads the environments fixture and rejects the bad one
+        run: |
+          set -u
+          # Without GITHUB_OUTPUT the reader prints its outputs; on a runner it would append them to that file.
+          out="$(env -u GITHUB_OUTPUT bash contract/read.sh fixtures/environments/.github/build.yml)"
+          echo "$out"
+          case "$out" in *'environments=[{"name":"test"'*'{"name":"prod"'*) ;; *) echo "::error::environments output missing or out of order"; exit 1 ;; esac
+          rc=0
+          err="$(bash contract/read.sh fixtures/bad-environments/.github/build.yml 2>&1 >/dev/null)" || rc=$?
+          echo "exit $rc: $err"
+          [ "$rc" -eq 1 ] || { echo "::error::expected exit 1 from the reader"; exit 1; }
+          case "$err" in *"environments and coolify-app are exclusive"*) ;; *) echo "::error::stderr does not name the exclusivity"; exit 1 ;; esac
 
   # Negative: app.yml's "Custom go image HEALTHCHECK" step run against a real image that declares none. The
   # step's script is read out of app.yml itself, so this tests what the workflow runs.

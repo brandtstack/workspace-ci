@@ -29,6 +29,18 @@ def notes():
     return ""
 
 
+if argv[:1] == ["api"] and any("/deployments" in a for a in argv):
+    # The GitHub Deployments API (scripts/record.sh --deployments). Bodies arrive on stdin (--input -) and are
+    # kept in state["dep_calls"] as [path, body]; creating answers {"id": 4242}. "fail_deployments" makes it fail.
+    path_arg = [a for a in argv if a.startswith("repos/")][0]
+    body = json.loads(sys.stdin.read() or "{}") if "--input" in argv else {}
+    state.setdefault("dep_calls", []).append([path_arg, body])
+    save()
+    if state.get("fail_deployments"):
+        sys.stderr.write("HTTP 403: fake failure\n")
+        sys.exit(1)
+    print(json.dumps({"id": 4242} if path_arg.endswith("/deployments") else {}))
+    sys.exit(0)
 if argv[:1] == ["api"]:
     # The commit->PR lookup. "pulls": [answer, ...] served in order, the last repeats; "" is an empty
     # association, "ERR" is a failed call, anything else is the PR head sha the --jq would print.
@@ -45,6 +57,16 @@ if argv[:1] == ["api"]:
         sys.exit(1)
     if ans:
         print(ans)
+    sys.exit(0)
+if argv[:2] == ["release", "list"]:
+    # `gh release list --json tagName --limit N -q .[].tagName`: the newest first, which here is the reverse of the
+    # store's insertion order. "fail": ["list"] fails it.
+    save()
+    if "list" in state.get("fail", []):
+        sys.stderr.write("HTTP 500: fake failure\n")
+        sys.exit(1)
+    for t in list(rel)[::-1][: int(argv[argv.index("--limit") + 1]) if "--limit" in argv else None]:
+        print(t)
     sys.exit(0)
 if argv[:1] == ["release"] and len(argv) >= 3:
     sub, tag = argv[1], argv[2]
@@ -69,6 +91,9 @@ if argv[:1] == ["release"] and len(argv) >= 3:
         text = notes()
         if "--generate-notes" in argv:
             text = (text + "\n" if text else "") + GENERATED
+        if "--latest" in argv:
+            for v in rel.values():
+                v["latest"] = False   # GitHub keeps one Latest Release
         rel[tag] = {"body": text, "latest": "--latest" in argv}
         save()
         sys.exit(0)
@@ -76,11 +101,26 @@ if argv[:1] == ["release"] and len(argv) >= 3:
         if tag not in rel:
             save()
             sys.exit(1)
+        if state.get("lose_edit", 0) > 0:
+            # "lose_edit": N. The first N edits succeed and change nothing: another job's write replaced them.
+            state["lose_edit"] -= 1
+            save()
+            sys.exit(0)
         if "--notes-file" in argv:
             rel[tag]["body"] = notes()
         if "--latest" in argv:
+            for v in rel.values():
+                v["latest"] = False   # GitHub keeps one Latest Release
             rel[tag]["latest"] = True
+        state["edits"] = state.get("edits", 0) + 1
         save()
+        slow = state.get("slow_edit")
+        if slow and state["edits"] > slow.get("after", 0):
+            # "slow_edit": {"after": N, "secs": S, "marker": path}. Edits after the N-th land, then take S seconds to
+            # return: a test signals the script in that window (the marker file says it has started).
+            open(slow["marker"], "w").close()
+            import time
+            time.sleep(slow["secs"])
         sys.exit(0)
 save()
 sys.stderr.write("fake gh: unhandled %r\n" % argv)

@@ -1,0 +1,5 @@
+# Deliberately invalid (environments with coolify-app): tests.yml asserts contract/read.sh rejects it. Never built.
+family: spa
+coolify-app: envtest0uuid0aaaa
+environments:
+  test: { coolify-app: envtest0uuid0aaaa, deploy: auto }

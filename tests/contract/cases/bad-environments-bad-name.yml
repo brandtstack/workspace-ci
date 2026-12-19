@@ -1,0 +1,4 @@
+# expect: environments.stage
+family: spa
+environments:
+  stage: { coolify-app: envtest0uuid0aaaa, deploy: auto }

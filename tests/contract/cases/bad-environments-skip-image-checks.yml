@@ -1,0 +1,7 @@
+# expect: skip-image-checks: not allowed with environments
+family: custom
+dockerfile: Dockerfile
+node: "24"
+environments:
+  test: { coolify-app: envtest0uuid0aaaa, deploy: auto }
+skip-image-checks: true

@@ -1,0 +1,5 @@
+# expect: environments and coolify-app are exclusive
+family: spa
+coolify-app: envtest0uuid0aaaa
+environments:
+  test: { coolify-app: envtest0uuid0aaaa, deploy: auto }

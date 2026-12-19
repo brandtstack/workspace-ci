@@ -1,0 +1,4 @@
+# expect: is not a Coolify uuid (8-64 lowercase letters and digits)
+family: spa
+environments:
+  test: { coolify-app: '../x/abcdefgh', deploy: auto }

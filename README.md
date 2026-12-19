@@ -16,6 +16,7 @@ actually read.
 | `pr-title.yml` | conventional-commit check on the PR title |
 | `pr-review.yml` | one advisory Claude review comment per PR, authenticated by workload identity federation (no API key) |
 | `release.yml` | on merge to main: mint `vX.Y.Z`, promote the tested image, push the tag, create the GitHub Release, and (Coolify apps) deploy and mark it Latest once live |
+| `promote.yml` | deploys one version to the `test` and `prod` environments of a `build.yml` that has `environments`, on demand or right after a release, and records each deploy on the Release and as a GitHub Deployment |
 
 ## Inputs
 
@@ -72,7 +73,7 @@ credentials: `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`,
 `ANTHROPIC_SERVICE_ACCOUNT_ID`, and `ANTHROPIC_WORKSPACE_ID` (sent only when set). See
 *Automatic PR review*.
 
-### `release.yml` (4 inputs, 3 secrets)
+### `release.yml` (4 inputs, 3 secrets, 1 output)
 
 | Input | Type | Default | What it does |
 | --- | --- | --- | --- |
@@ -83,6 +84,22 @@ credentials: `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`,
 
 Secrets (all optional, but needed **together** to deploy): `COOLIFY_TOKEN`, `CF_ACCESS_CLIENT_ID`,
 `CF_ACCESS_CLIENT_SECRET`.
+
+Output `version`: the `vX.Y.Z` this run minted, or empty when it minted nothing (the commit was already tagged, so a
+re-run). Callers without `environments` can ignore it.
+
+### `promote.yml` (5 inputs, 3 secrets)
+
+| Input | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `version` | string | required | The tag to deploy, `vX.Y.Z`. It must be a tag with a GitHub Release |
+| `environment` | string | `prod` | `test`, `prod`, or `auto`: every environment whose `deploy` is `auto`, test before prod |
+| `force` | boolean | `false` | Deploy a named environment even inside its deploy window |
+| `request-id` | string | `''` | Only so the caller can put it in its own `run-name`. Letters, digits, `_` and `-`, at most 64; otherwise unused |
+| `runner` | string | `'"ubuntu-latest"'` | JSON for `runs-on` |
+
+Secrets: the same three as `release.yml`. All three are needed; a missing one fails the run before any call.
+The deploy job asks for `contents: write` and `deployments: write`, so a caller's job that calls it must grant both.
 
 ## Consuming it
 
@@ -325,6 +342,120 @@ and the tag pushed, so a refused or mismatched sync leaves nothing minted and a 
       CF_ACCESS_CLIENT_ID:     ${{ secrets.CF_ACCESS_CLIENT_ID }}
       CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
 ```
+
+`build.yml` may instead carry an `environments` map with a `test` and/or a `prod` entry, each with a
+`coolify-app` (one uuid) and a `deploy` of `auto` or `manual`; it is exclusive with `coolify-app`. An `auto`
+environment is deployed by the release on merge; a `manual` environment is deployed only on demand. `prod` may
+also carry a `window` (`days` like `sat` or `mon-fri`, `from` and `to` as quoted 24-hour `HH:MM` with `from` earlier than `to`, and `tz`), a
+time range in which an on-demand deploy is refused unless forced. The reader emits the map as the
+`environments` output: one line of JSON, `test` before `prod`, empty when the key is absent.
+
+```yaml
+environments:
+  test: { coolify-app: <uuid>, deploy: auto }
+  prod: { coolify-app: <uuid>, deploy: manual, window: { days: mon-fri, from: "08:00", to: "16:00", tz: Europe/Oslo } }
+```
+
+### Environments: `promote.yml`
+
+With `environments`, `release.yml` (still `contract: true`, no `coolify-app-uuid`) only mints the version, promotes the
+image, pushes the tag and creates the Release. It deploys nothing, and it asks for no new permission. The Release is
+created without a state line and is **not** Latest: the Latest Release is the version running in production, and only
+a successful `prod` deploy sets it. It returns the minted version as its `version` output, empty when it minted nothing.
+
+`promote.yml` does the deploying. Add a job to the caller's `ci.yml` that runs it for the `auto` environments, right
+after the release:
+
+```yaml
+  deploy:
+    needs: [release]
+    if: needs.release.outputs.version != ''
+    uses: brandtstack/workspace-ci/.github/workflows/promote.yml@<40-hex> # main
+    permissions: { contents: write, deployments: write }
+    with:
+      version: ${{ needs.release.outputs.version }}
+      environment: auto
+      runner: '["self-hosted","<label>"]'
+    secrets:
+      COOLIFY_TOKEN:           ${{ secrets.COOLIFY_TOKEN }}
+      CF_ACCESS_CLIENT_ID:     ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+```
+
+A re-run of an already-tagged commit has an empty `version`, so it deploys nothing. For an on-demand deploy, for
+example `prod` after `test`, add a `.github/workflows/deploy.yml` to the caller:
+
+```yaml
+name: deploy
+run-name: deploy ${{ inputs.version }} ${{ inputs.request-id }}
+on:
+  workflow_dispatch:
+    inputs:
+      version: { description: 'Tag to deploy, e.g. v1.2.3', required: true, type: string }
+      force: { description: 'Deploy even inside the deploy window', type: boolean, default: false }
+      request-id: { description: 'Optional id to find this run by', type: string, default: '' }
+jobs:
+  deploy:
+    uses: brandtstack/workspace-ci/.github/workflows/promote.yml@<40-hex> # main
+    permissions: { contents: write, deployments: write }
+    with:
+      version: ${{ inputs.version }}
+      environment: prod
+      force: ${{ inputs.force }}
+      request-id: ${{ inputs.request-id }}
+      runner: '["self-hosted","<label>"]'
+    secrets:
+      COOLIFY_TOKEN:           ${{ secrets.COOLIFY_TOKEN }}
+      CF_ACCESS_CLIENT_ID:     ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+```
+
+Every guard runs before any Coolify call: the repository must have `environments`, the version must be a tag with a
+Release, and the environment must be in `build.yml`. A deploy then syncs the app's port and health check from the
+contract, deploys, waits for Coolify to report the deployment finished and the app running and healthy, and writes to
+the Release of that version. The lines, oldest first, above the generated notes:
+
+- `⏳ prod deploying` while it runs, then in its place `✅ prod <time>`, or `❌ prod deploy failed <time> (<stage>)`
+  with the stage the deploy stopped at, or `⏸ prod superseded by <tag>` when a newer deploy took over
+- `↩ left prod <time> (now vX.Y.Z)` on the Release of the version that was live in `prod` before, after an `ok`
+  deploy of a different version. It is chosen from the Releases, not from the app's configured image tag (a failed
+  deploy sets that tag too): a Release is live when it has a `✅ prod ...` line (for `prod` also the older
+  `✅ live in production` line) with no `↩ left prod ...` line after it. Nothing live besides the new version means no
+  line. If more than one Release is live (earlier lines were lost), each gets one
+- a successful `prod` deploy also makes that Release the Latest one
+
+A cancelled run records itself: the deploy step catches the cancel and writes `❌ prod deploy failed <time> (cancelled)`
+in place of the `⏳` line (and ends the Deployment as `failure`). A `⏳` line left behind some other way (a runner that
+died) is replaced by the next deploy's own line, never duplicated, and an outcome removes every `⏳` line of its
+environment. Two jobs editing one Release at once can lose a line, so each write is read back and redone, up to three
+tries, until it is there. A body saved through GitHub's web editor (CRLF line ends) is read the same way.
+
+A failed or cancelled deploy puts the app's configured image tag and `APP_VERSION` back to the version it replaced (the
+old container keeps serving, and a status tool, a restart or a hand redeploy must not pick up the failed version). It
+only does so while the app's tag is still the version this run set; a refused write is a warning, and nothing is
+redeployed. A `⏸ superseded` deploy ends with outcome `superseded` and exit 0 in `deploy-env.sh`, but `promote.yml`
+then fails the job (`Stop when superseded`), so with `auto` the run does not go on to the next environment: a newer
+deploy that took over `test` is not followed by this older version going to `prod`. `deploy-env.sh` checks its
+arguments before any call: `--version` and `--previous` must be `vX.Y.Z`, `--uuid` 8-64 lowercase letters and digits.
+
+The version check in the deploy script compares the app's configured image tag, which the script itself just set, so
+it only catches a change made from outside. What proves the new image is the one running is Coolify's own rule that a
+deployment ends `failed` when the new container does not pass its health check (the old container keeps serving),
+plus the script's health check of the app after the deployment.
+
+Deploys of one environment run one at a time. GitHub keeps one running and one pending run per concurrency group, so a
+third request cancels the pending second: the latest request wins and the cancelled one never starts, which is meant.
+
+Every deploy is also a GitHub Deployment on the repository, in the environment `test` or `production`: `in_progress`
+while it runs, then `success` or `failure`. Rolling back is deploying an older version: the same lines are written
+and the older Release becomes Latest again.
+
+The `window` on `prod` is a time range in which an on-demand `prod` deploy is refused, with `inside deploy window` in
+the error, unless `force` is set. `days` is a day or an inclusive range such as `mon-fri`, and a range may wrap
+(`fri-mon`); `from` is inclusive and `to` is exclusive, in the window's `tz`. The window never applies to `auto`, which
+is what a merge does. A `tz` the runner does not know counts as inside, so only `force` gets past it. A window that
+runs past midnight is refused by the contract (`from` must be earlier than `to`): split it in two. `to` may be `24:00`,
+the end of the day.
 
 Rolling back across a port change (an app's first contract release moved it to 80) is not a plain tag
 swap: PATCH `ports_exposes` and the health check back to the old values first.

@@ -30,7 +30,7 @@ def base(**kw):
         "private-registry": "false", "coolify-app": "", "smoke-args": "",
         "go-main": "", "go-dir": "", "migrate": "false",
         "smoke-env-b64": "", "smoke-postgres": "", "smoke-random": "", "skip-image-checks": "false",
-        "allow-root-image": "false",
+        "allow-root-image": "false", "environments": "",
     }
     out.update(kw)
     return out
@@ -66,6 +66,19 @@ EXPECTED = {
     "ok-skip-image-checks": base(family="custom", dockerfile="Dockerfile", go="1.27", **{"skip-image-checks": "true"}),
     "ok-allow-root-image": base(family="custom", dockerfile="Dockerfile", node="24",
                                 **{"skip-image-checks": "true", "allow-root-image": "true"}),
+    "ok-environments": base(
+        family="spa", dockerfile=dockerfile("spa"), node="24",
+        environments='[{"name":"test","coolify-app":"envtest0uuid0aaaa","deploy":"auto"},'
+                     '{"name":"prod","coolify-app":"envprod0uuid0bbbb","deploy":"manual",'
+                     '"window":{"days":"mon-fri","from":"08:00","to":"16:30","tz":"Europe/Oslo"}}]'),
+    "ok-environments-prod-only": base(
+        family="spa", dockerfile=dockerfile("spa"), node="24",
+        environments='[{"name":"prod","coolify-app":"envprod0uuid0bbbb","deploy":"manual",'
+                     '"window":{"days":"sat","from":"00:00","to":"23:59","tz":"UTC"}}]'),
+    "ok-environments-window-to-24": base(
+        family="spa", dockerfile=dockerfile("spa"), node="24",
+        environments='[{"name":"prod","coolify-app":"envprod0uuid0bbbb","deploy":"manual",'
+                     '"window":{"days":"mon-fri","from":"08:00","to":"24:00","tz":"UTC"}}]'),
 }
 
 
@@ -206,6 +219,25 @@ class ContractTests(unittest.TestCase):
         got = base64.b64decode(parse_output(written)["smoke-env-b64"]).decode()
         self.assertEqual(got, SMOKE_ENV_TEXT)
 
+    def test_environments_output_is_one_line_in_test_then_prod_order(self):
+        import json
+        p, written = run(os.path.join(CASES, "ok-environments.yml"), self.cache)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        raw = parse_output(written)["environments"]
+        self.assertNotIn("\n", raw)
+        self.assertEqual([e["name"] for e in json.loads(raw)], ["test", "prod"])
+        self.assertNotIn("window", json.loads(raw)[0])
+
+    def test_environments_fixtures(self):
+        fx = os.path.join(ROOT, "fixtures")
+        p, written = run(os.path.join(fx, "environments", ".github", "build.yml"), self.cache)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(parse_output(written)["coolify-app"], "")
+        self.assertIn('"name":"prod"', parse_output(written)["environments"])
+        p, written = run(os.path.join(fx, "bad-environments", ".github", "build.yml"), self.cache)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("environments and coolify-app are exclusive", p.stderr)
+
     def test_smoke_keys_default_to_empty(self):
         p, written = run(os.path.join(CASES, "ok-spa-min.yml"), self.cache)
         o = parse_output(written)
@@ -213,7 +245,7 @@ class ContractTests(unittest.TestCase):
 
     def test_every_fixture_has_a_valid_contract_and_a_matrix_row(self):
         fx = os.path.join(ROOT, "fixtures")
-        names = sorted(n for n in os.listdir(fx) if os.path.isdir(os.path.join(fx, n)) and n != "bad-contract")
+        names = sorted(n for n in os.listdir(fx) if os.path.isdir(os.path.join(fx, n)) and n not in ("bad-contract", "bad-environments", "environments"))
         for n in names:
             with self.subTest(fixture=n):
                 p, _ = run(os.path.join(fx, n, ".github", "build.yml"), self.cache)

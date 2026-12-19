@@ -1,0 +1,4 @@
+# expect: environments.test.deploy
+family: spa
+environments:
+  test: { coolify-app: envtest0uuid0aaaa, deploy: sometimes }

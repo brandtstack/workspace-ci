@@ -76,7 +76,12 @@ class Stub(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/api/v1/applications/"):
             if "app_raw" in s:
                 return self.raw(200, s["app_raw"])
-            return self.reply(s.get("app_code", 200), dict(Stub.app, docker_registry_image_tag=s.get("app_tag", VER),
+            # "app_tag" pins the tag; otherwise it is the one a PATCH stored, else "app_tag_initial", else VER
+            tag = s["app_tag"] if "app_tag" in s else Stub.app.get("docker_registry_image_tag", s.get("app_tag_initial", VER))
+            if "app_tag_seq" in s:
+                # served in order, the last one repeats (a second reader sees what a third party changed meanwhile)
+                tag = s["app_tag_seq"].pop(0) if len(s["app_tag_seq"]) > 1 else s["app_tag_seq"][0]
+            return self.reply(s.get("app_code", 200), dict(Stub.app, docker_registry_image_tag=tag,
                                                            planted=FX["PLANTED"], **s.get("app_override", {})))
         if self.path.startswith("/api/v1/deploy"):
             if "deploy_code" in s:
@@ -91,6 +96,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
         Stub.patches.append(body)
         code = s.get("patch_code", 200)
+        if "fail_patch_at" in s and len(Stub.patches) - 1 == s["fail_patch_at"]:
+            code = s.get("fail_patch_code", 422)   # only the N-th PATCH (0-based) is refused
         if code != 200 and "fail_body" in s:
             return self.raw(code, s["fail_body"])
         if code == 200:
@@ -622,6 +629,56 @@ def rows(port):
     script = [x for x in yaml.safe_load(open(WORKFLOW))["jobs"]["release"]["steps"] if x.get("name") == P][0]["run"]
     add("pr-head: default bound is 10 tries 30 s apart",
         "PR_LOOKUP_TRIES:-10" in script and "PR_LOOKUP_SLEEP:-30" in script, "")
+
+    # ---- a contract with `environments`: release.yml mints, promotes the image, tags, creates the Release; it deploys nothing ----
+    ENVS = '[{"name":"test","coolify-app":"envtest0uuid0aaaa","deploy":"auto"},{"name":"prod","coolify-app":"envprod0uuid0bbbb","deploy":"manual"}]'
+    T = "Resolve the Coolify target"
+    tenv = {"CONTRACT": "true", "INPUT_UUID": "", "APPS": "", "FAMILY": "spa", "NODE": "24", "GO": "", "ENVIRONMENTS": ENVS}
+    r = run(port, T, env=tenv)
+    add("environments: the Coolify target is empty (no family or toolchain output either)",
+        r["rc"] == 0 and "uuid=" in r["output"].splitlines() and "family=" not in r["output"] and "toolchain=" not in r["output"],
+        r["out"] + r["output"])
+    r = run(port, T, env=dict(tenv, APPS="envtest0uuid0aaaa"))
+    add("environments: together with a coolify-app the target step fails", r["rc"] == 1 and "::error::" in r["out"], r["out"])
+    r = run(port, T, env=dict(tenv, ENVIRONMENTS="", APPS="app0example0test"))
+    add("no environments: the single contract target is resolved exactly as before",
+        r["rc"] == 0 and "uuid=app0example0test" in r["output"] and "family=spa" in r["output"], r["out"] + r["output"])
+    r = run(port, T, env=dict(tenv, ENVIRONMENTS="", APPS=""))
+    add("no environments and no coolify-app: still refused", r["rc"] == 1 and "exactly one app" in r["out"], r["out"])
+    coolify_steps = ["Refuse to deploy an image whose checks were skipped", "Sync Coolify from build.yml", "Set APP_VERSION on the Coolify application",
+                     "Point the Coolify application at ${{ steps.v.outputs.version }}", "Deploy", "Wait for the deployment and mark the Release",
+                     "Mark a Release whose deploy never started"]
+    seen = {n for n, x in steps.items() if any(k in json.dumps(x) for k in ("COOLIFY_TOKEN", "coolify.brandtstack.com"))}
+    add("environments: every Coolify-touching step (the skipped-checks refusal, sync, APP_VERSION, point, deploy, wait, mark) is skipped when the target is empty",
+        seen <= set(coolify_steps) and all("steps.target.outputs.uuid != ''" in str(steps[n].get("if", "")) for n in coolify_steps),
+        str([(n, steps[n].get("if")) for n in coolify_steps]) + str(seen))
+    add("the refusal step for environments is gone", "Refuse environments (not supported by this release workflow yet)" not in names, " | ".join(names))
+    for skip in ("false", "true"):
+        r = run(port, C, env={"SKIP": skip, "WAIT": "false", "ENVIRONMENTS": ENVS})
+        c = creates(r)
+        bd = r["rel"].get(VER, {}).get("body", "")
+        add("environments (skip=%s): Release created with no state line, not Latest, only the generated notes" % skip,
+            r["rc"] == 0 and len(c) == 1 and "--latest=false" in c[0] and not r["rel"][VER]["latest"]
+            and not any(m in bd for m in "⏳✅❌❔⏸↩") and "What's Changed" in bd and not edits(r),
+            json.dumps(r["calls"]) + bd)
+    r = run(port, C, env={"SKIP": "false", "WAIT": "false", "ENVIRONMENTS": ""})
+    add("no environments, tag-only: still Latest at once", r["rc"] == 0 and r["rel"][VER]["latest"], json.dumps(r["calls"]))
+    add("Create reads the environments output", steps[C]["env"].get("ENVIRONMENTS") == "${{ steps.contract.outputs.environments }}", str(steps[C]["env"]))
+    job = yaml.safe_load(open(WORKFLOW))["jobs"]["release"]
+    top = yaml.safe_load(open(WORKFLOW))
+    # (PyYAML reads the bare key `on` as True)
+    wc = (top.get("on") or top.get(True))["workflow_call"]
+    add("workflow_call output version is the release job's version output",
+        wc["outputs"]["version"]["value"] == "${{ jobs.release.outputs.version }}", str(wc.get("outputs")))
+    add("the version output is the minted tag, empty unless this run pushed the tag",
+        job["outputs"]["version"] == "${{ steps.tag.outcome == 'success' && steps.ver.outputs.version || '' }}"
+        and steps["Push git tag"]["if"] == "steps.guard.outputs.skip == 'false'" and steps["Push git tag"].get("id") == "tag", str(job.get("outputs")))
+    import re
+    perms = [top.get("permissions", {}), job["permissions"]]
+    add("release.yml asks for no deployments scope, anywhere",
+        all("deployments" not in x for x in perms) and not re.search(r"^\s*deployments\s*:", open(WORKFLOW).read(), re.M), str(perms))
+    add("release.yml's job permissions are exactly contents write, packages write, pull-requests read",
+        job["permissions"] == {"contents": "write", "packages": "write", "pull-requests": "read"}, str(job["permissions"]))
 
     return checks
 

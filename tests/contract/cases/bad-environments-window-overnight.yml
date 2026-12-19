@@ -1,0 +1,4 @@
+# expect: environments.prod.window: from must be earlier than to (split an overnight window in two)
+family: spa
+environments:
+  prod: { coolify-app: envprod0uuid0bbbb, deploy: manual, window: { days: mon-fri, from: '22:00', to: '06:00', tz: UTC } }

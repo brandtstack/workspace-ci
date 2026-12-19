@@ -10,8 +10,16 @@ def badpath: isstr and (startswith("/") or test("(\\A|/)\\.\\.(/|\\z)"));
 
 def keys_allowed: ["family","dockerfile","node","go","prisma","dotenvx","integration",
   "favicon","build-args","private-registry","coolify-app","smoke-args","go-main","go-dir","migrate",
-  "smoke-env","smoke-postgres","smoke-random","skip-image-checks","allow-root-image"];
+  "smoke-env","smoke-postgres","smoke-random","skip-image-checks","allow-root-image","environments"];
 def envname: "\\A[A-Z_][A-Z0-9_]*\\z";
+# Coolify uuids (lowercase alphanumerics). The value is interpolated into authenticated Coolify API URLs by
+# release.yml, so nothing path- or query-shaped may pass. One check for coolify-app and for environments.
+def baduuid: (isstr | not) or (test("\\A[a-z0-9]{8,64}\\z") | not);
+def uuiderr($label): "\($label): \(.) is not a Coolify uuid (8-64 lowercase letters and digits)";
+def envnames: ["test","prod"];
+def okdays: "\\A(mon|tue|wed|thu|fri|sat|sun)(-(mon|tue|wed|thu|fri|sat|sun))?\\z";
+def oktime: "\\A([01][0-9]|2[0-3]):[0-5][0-9]\\z";
+def oktimeto: "\\A(([01][0-9]|2[0-3]):[0-5][0-9]|24:00)\\z";
 def bools: ["prisma","dotenvx","integration","private-registry","migrate","skip-image-checks","allow-root-image"];
 
 . as $c
@@ -79,11 +87,54 @@ def bools: ["prisma","dotenvx","integration","private-registry","migrate","skip-
       (if has("coolify-app") then
          (if ($c["coolify-app"] | nonempty) or (($c["coolify-app"] | type) == "array" and ($c["coolify-app"] | length) > 0 and ($c["coolify-app"] | all(nonempty)))
           then
-            # Coolify uuids (lowercase alphanumerics). The value is interpolated into authenticated
-            # Coolify API URLs by release.yml, so nothing path- or query-shaped may pass.
-            ([$c["coolify-app"]] | flatten | map(select(test("\\A[a-z0-9]{8,64}\\z") | not)) | .[]
-             | "coolify-app: \(.) is not a Coolify uuid (8-64 lowercase letters and digits)")
+            ([$c["coolify-app"]] | flatten | map(select(baduuid)) | .[] | uuiderr("coolify-app"))
           else "coolify-app: must be a string or a non-empty list of strings" end)
+       else empty end),
+      # environments: test and prod, each a Coolify app and a deploy mode; prod alone may carry a window
+      (if has("environments") and has("coolify-app") then "environments and coolify-app are exclusive" else empty end),
+      (if has("environments") then
+         (if ($c.environments | type) != "object" or ($c.environments | length) == 0
+          then "environments: must be a non-empty map of test and/or prod"
+          else ($c.environments | to_entries[] | . as $e | "environments.\(.key)" as $p
+            | (if (envnames | index($e.key)) == null then "\($p): unknown environment (must be test or prod)"
+               elif ($e.value | type) != "object" then "\($p): must be a map"
+               else
+                 ($e.value | keys_unsorted[] | select(. as $k | ["coolify-app","deploy","window"] | index($k) | not)
+                   | "\($p).\(.): unknown key"),
+                 (if ($e.value | has("coolify-app") | not) then "\($p).coolify-app: required"
+                  elif ($e.value["coolify-app"] | baduuid) then ($e.value["coolify-app"] | uuiderr("\($p).coolify-app"))
+                  else empty end),
+                 (if ($e.value | has("deploy") | not) then "\($p).deploy: required"
+                  elif $e.value.deploy != "auto" and $e.value.deploy != "manual" then "\($p).deploy: must be auto or manual"
+                  else empty end),
+                 (if ($e.value | has("window")) then
+                    (if $e.key != "prod" then "\($p).window: only allowed on prod"
+                     elif ($e.value.window | type) != "object" then "\($p).window: must be a map of days, from, to and tz"
+                     else
+                       ($e.value.window as $w
+                        | ($w | keys_unsorted[] | select(. as $k | ["days","from","to","tz"] | index($k) | not)
+                            | "\($p).window.\(.): unknown key"),
+                          (if ($w | has("days") | not) then "\($p).window.days: required"
+                           elif ($w.days | isstr | not) or ($w.days | test(okdays) | not)
+                             then "\($p).window.days: must be a lower-case day or range like sat or mon-fri"
+                           else empty end),
+                          (("from","to") as $k
+                            | if ($w | has($k) | not) then "\($p).window.\($k): required"
+                              elif ($w[$k] | isstr | not) or ($w[$k] | test(if $k == "to" then oktimeto else oktime end) | not)
+                                then "\($p).window.\($k): must be a 24-hour time like 08:00 (quote it)"
+                              else empty end),
+                          # HH:MM compares as a string; an overnight window (from later than to) would match nothing
+                          (if ($w.from | isstr) and ($w.to | isstr) and ($w.from | test(oktime)) and ($w.to | test(oktimeto))
+                              and ($w.from >= $w.to)
+                           then "\($p).window: from must be earlier than to (split an overnight window in two)"
+                           else empty end),
+                          (if ($w | has("tz") | not) then "\($p).window.tz: required"
+                           elif ($w.tz | nonempty | not) then "\($p).window.tz: must be a non-empty string"
+                           else empty end))
+                     end)
+                  else empty end)
+               end))
+          end)
        else empty end),
       (if has("smoke-args") and ($c["smoke-args"] | isstr | not) then "smoke-args: must be a string" else empty end),
       # smoke-env: a map written to an --env-file, so a value may hold spaces, quotes and `=`, but no line break
@@ -125,6 +176,7 @@ def bools: ["prisma","dotenvx","integration","private-registry","migrate","skip-
       (if $c["skip-image-checks"] == true then
          (if $famok != null and $fam != "custom" then "skip-image-checks: only allowed with family custom" else empty end),
          (if has("coolify-app") then "skip-image-checks: not allowed with coolify-app (a Coolify app needs port 80 and /healthz)" else empty end),
+         (if has("environments") then "skip-image-checks: not allowed with environments (a Coolify app needs port 80 and /healthz)" else empty end),
          (("smoke-args","smoke-env","smoke-postgres","smoke-random") as $k | select(has($k))
            | "skip-image-checks: not allowed with \($k) (the image is not booted)")
        else empty end),
@@ -164,7 +216,14 @@ def bools: ["prisma","dotenvx","integration","private-registry","migrate","skip-
           "smoke-postgres": (if has("smoke-postgres") then $c["smoke-postgres"] | join(" ") else "" end),
           "smoke-random": (if has("smoke-random") then [$c["smoke-random"] | to_entries[] | "\(.key):\(.value)"] | join(" ") else "" end),
           "skip-image-checks": bl("skip-image-checks"),
-          "allow-root-image": bl("allow-root-image")
+          "allow-root-image": bl("allow-root-image"),
+          # compact one-line JSON, test before prod; empty when the key is absent (like the other optional outputs)
+          environments: (if has("environments") then
+              [envnames[] as $n | select($c.environments | has($n)) | $c.environments[$n] as $e
+               | {name: $n, "coolify-app": $e["coolify-app"], deploy: $e.deploy}
+                 + (if $e.window then {window: {days: $e.window.days, from: $e.window.from, to: $e.window.to, tz: $e.window.tz}} else {} end)]
+              | tojson
+            else "" end)
         }}
       end
   end
