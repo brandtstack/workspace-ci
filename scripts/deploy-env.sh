@@ -18,7 +18,8 @@
 # itself is never contacted. A tag that is no longer the version means a newer merge took over: superseded, exit 0.
 # On failure: exit 1 and "stage=<queued|image|deploying|health|version>" is the LAST line of stdout.
 #
-# The Release gets scripts/record.sh lines: pending first, then ok, failed or superseded.
+# The Release gets scripts/record.sh lines: pending first, then ok, failed or superseded. On exit 0 the step output
+# "outcome" is ok or superseded (a caller writes its "left" line only for ok).
 # --deployments: passed to record.sh (mirrors the outcome as a GitHub Deployment).
 #
 # Response bodies can echo env values: only HTTP codes and a sanitised one-line message are ever printed.
@@ -196,6 +197,7 @@ case "$tag_state" in
 esac
 if [ "$tag_state" = "moved" ]; then
   rec superseded "${shown:-a newer version}"
+  if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "outcome=superseded" >> "$GITHUB_OUTPUT"; fi
   echo "deployment ${DEP} ended '${status}'; the app has moved on to ${shown:-a newer version}"
   exit 0
 fi
@@ -213,4 +215,5 @@ if [ "$health" != ok ]; then
   fail health
 fi
 rec ok
+if [ -n "${GITHUB_OUTPUT:-}" ]; then echo "outcome=ok" >> "$GITHUB_OUTPUT"; fi
 exit 0

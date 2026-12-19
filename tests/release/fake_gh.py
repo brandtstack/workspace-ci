@@ -81,6 +81,9 @@ if argv[:1] == ["release"] and len(argv) >= 3:
         text = notes()
         if "--generate-notes" in argv:
             text = (text + "\n" if text else "") + GENERATED
+        if "--latest" in argv:
+            for v in rel.values():
+                v["latest"] = False   # GitHub keeps one Latest Release
         rel[tag] = {"body": text, "latest": "--latest" in argv}
         save()
         sys.exit(0)
@@ -91,6 +94,8 @@ if argv[:1] == ["release"] and len(argv) >= 3:
         if "--notes-file" in argv:
             rel[tag]["body"] = notes()
         if "--latest" in argv:
+            for v in rel.values():
+                v["latest"] = False   # GitHub keeps one Latest Release
             rel[tag]["latest"] = True
         save()
         sys.exit(0)

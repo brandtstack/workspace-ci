@@ -1,0 +1,290 @@
+name: promote
+
+# Deploys one version of an app to its Coolify environments (test, prod) on demand, and records it.
+# For a caller whose .github/build.yml has `environments`: release.yml mints the version and the Release and
+# deploys nothing; the caller's next job calls this workflow with environment: auto (the `auto` environments, test
+# before prod), and a caller's own deploy.yml (workflow_dispatch) calls it with environment: prod. Rolling back is
+# deploying an older version.
+#
+# Two jobs. `plan` runs every guard before any Coolify call: the contract has environments, the version is a tag with
+# a Release, the environment exists, and (for a named environment only, never auto) the deploy window. `deploy` is a
+# matrix over the planned environments, one at a time, test before prod, stopping at the first failure. Each deploy
+# reads the version the app runs now, syncs the app's port and health check from the contract, deploys and waits
+# (scripts/deploy-env.sh), and then writes "left" on the Release of the version it replaced.
+#
+# Every deploy is also a GitHub Deployment (test / production), made through the API by scripts/record.sh: that needs
+# `deployments: write`, which is why this is a separate workflow and release.yml never asks for it. No workflow-level
+# `environment:` key is used (it would bring protection-rule semantics).
+
+on:
+  workflow_call:
+    inputs:
+      # The tag to deploy: vX.Y.Z, an existing tag with a GitHub Release.
+      version: { type: string, required: true }
+      # test, prod, or auto (every environment whose deploy is auto in build.yml, test then prod).
+      environment: { type: string, default: prod }
+      # Deploy inside a prod deploy window anyway. Never needed for auto, which ignores windows.
+      force: { type: boolean, default: false }
+      # Accepted only so a caller can put it in its own run-name; checked for shape and otherwise ignored.
+      request-id: { type: string, default: '' }
+      # JSON for runs-on. A private repo on a self-hosted runner passes '["self-hosted","<label>"]'. The default
+      # stays GitHub-hosted, so this public repo and every caller that does not opt in never touch a
+      # self-hosted runner. NEVER set it from a public repo.
+      runner: { type: string, default: '"ubuntu-latest"' }
+    secrets:
+      # All three are needed to reach the Coolify API: the CF pair gets past Cloudflare Access at the edge, the
+      # bearer authenticates to Coolify itself. Optional only so a caller can pass them through; the plan job
+      # fails with a clear error before any call when one is missing.
+      COOLIFY_TOKEN:           { required: false }
+      CF_ACCESS_CLIENT_ID:     { required: false }
+      CF_ACCESS_CLIENT_SECRET: { required: false }
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has-targets: ${{ steps.plan.outputs.has-targets }}
+      family: ${{ steps.plan.outputs.family }}
+      toolchain: ${{ steps.plan.outputs.toolchain }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0        # the version must be a tag
+          fetch-tags: true
+          persist-credentials: false
+
+      # Same mechanism as release.yml and app.yml: workspace-ci at job.workflow_sha, never main.
+      - name: Require the workflow's own ref
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [ -z "$WF_REPO" ] || [ -z "$WF_SHA" ]; then
+            echo "::error::job.workflow_repository / job.workflow_sha is empty - cannot check out workspace-ci at its own ref (never falling back to main)"
+            exit 1
+          fi
+
+      - name: Check out workspace-ci at its own ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ws-ci
+          persist-credentials: false
+
+      - name: Move workspace-ci out of the workspace
+        run: |
+          set -euo pipefail
+          if [ -e "$RUNNER_TEMP/ws-ci" ]; then
+            echo "::error::$RUNNER_TEMP/ws-ci already exists"
+            exit 1
+          fi
+          mv "$GITHUB_WORKSPACE/.ws-ci" "$RUNNER_TEMP/ws-ci"
+          echo "workspace-ci resolved: ${{ job.workflow_repository }}@${{ job.workflow_sha }}"
+
+      - name: Read the build contract
+        id: contract
+        run: bash "$RUNNER_TEMP/ws-ci/contract/read.sh" .github/build.yml
+
+      - name: Check the request and plan the deploy
+        id: plan
+        env:
+          VERSION: ${{ inputs.version }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          FORCE: ${{ inputs.force }}
+          REQUEST_ID: ${{ inputs.request-id }}
+          ENVIRONMENTS: ${{ steps.contract.outputs.environments }}
+          FAMILY: ${{ steps.contract.outputs.family }}
+          NODE: ${{ steps.contract.outputs.node }}
+          GO: ${{ steps.contract.outputs.go }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # Only checked for presence here, so a missing secret fails before any Coolify call.
+          BEARER: ${{ secrets.COOLIFY_TOKEN }}
+          CFID:   ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CFSEC:  ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          WS="$RUNNER_TEMP/ws-ci"
+          fail() { echo "::error::$1"; exit 1; }
+          if [ -z "${BEARER:-}" ] || [ -z "${CFID:-}" ] || [ -z "${CFSEC:-}" ]; then
+            fail "promote needs COOLIFY_TOKEN, CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET; nothing was deployed"
+          fi
+          [[ "$REQUEST_ID" =~ ^[A-Za-z0-9_-]{0,64}$ ]] || fail "request-id may only hold letters, digits, _ and -, at most 64"
+          if [ -z "$ENVIRONMENTS" ]; then
+            fail "this repository has no environments in .github/build.yml; a merge deploys it"
+          fi
+          jq -e 'type == "array"' <<<"$ENVIRONMENTS" >/dev/null 2>&1 || fail "the environments output of build.yml is not a list"
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "version must look like v1.2.3"
+          case "$ENVIRONMENT" in
+            auto|test|prod) ;;
+            *) fail "environment must be test, prod or auto" ;;
+          esac
+          git rev-parse -q --verify "refs/tags/${VERSION}" >/dev/null 2>&1 || fail "no such version: ${VERSION} is not a tag of this repository"
+          gh release view "$VERSION" >/dev/null 2>&1 || fail "version has no Release: ${VERSION} (a deploy records itself on the Release)"
+
+          if [ "$ENVIRONMENT" = auto ]; then
+            # Every environment whose deploy is auto, in the contract's order (test, then prod). A window never
+            # applies here: auto is what a merge does.
+            sel="$(jq -c '[.[] | select(.deploy == "auto")]' <<<"$ENVIRONMENTS")"
+          else
+            sel="$(jq -c --arg n "$ENVIRONMENT" '[.[] | select(.name == $n)]' <<<"$ENVIRONMENTS")"
+            [ "$(jq 'length' <<<"$sel")" = 1 ] || fail "environment ${ENVIRONMENT} is not in .github/build.yml"
+            window="$(jq -c '.[0].window // empty' <<<"$sel")"
+            if [ -n "$window" ]; then
+              # in-window.sh: exit 1 outside; exit 0 inside, and also for a window it cannot evaluate (fails closed).
+              rc=0
+              bash "$WS/scripts/in-window.sh" "$window" ${DEPLOY_WINDOW_NOW:+"$DEPLOY_WINDOW_NOW"} || rc=$?
+              if [ "$rc" != 1 ]; then
+                [ "$rc" = 0 ] || echo "::error::the deploy window could not be evaluated"
+                what="$(jq -r '"\(.days) \(.from)-\(.to)"' <<<"$window" 2>/dev/null || echo "the window")"
+                if [ "$FORCE" = true ]; then
+                  echo "::notice::inside deploy window (${what}); continuing because force is set"
+                else
+                  fail "inside deploy window (${what}). Run it again with force to deploy anyway"
+                fi
+              fi
+            fi
+          fi
+
+          # Re-checked here, because the uuid is interpolated into authenticated Coolify URLs in the next job.
+          bad="$(jq -r '.[] | select((.["coolify-app"] | type != "string") or (.["coolify-app"] | test("\\A[a-z0-9]{8,64}\\z") | not)) | .name' <<<"$sel")"
+          [ -z "$bad" ] || fail "an environment's coolify-app is not a Coolify uuid (8-64 lowercase letters and digits)"
+          # The toolchain decides the Coolify settings for a custom app, as in release.yml's target step.
+          case "$FAMILY" in
+            next|spa|go|custom) ;;
+            *) fail "unsupported family in build.yml" ;;
+          esac
+          if [ -n "${NODE:-}" ]; then toolchain=node
+          elif [ -n "${GO:-}" ]; then toolchain=go
+          else fail "no node or go in build.yml, so no toolchain for the Coolify settings"
+          fi
+          matrix="$(jq -c '{include: [.[] | {name: .name, uuid: .["coolify-app"]}]}' <<<"$sel")"
+          n="$(jq '.include | length' <<<"$matrix")"
+          if [ "$n" = 0 ]; then
+            echo "::notice::no environment has deploy: auto in build.yml; nothing to deploy"
+            has=false
+          else
+            has=true
+          fi
+          echo "deploying ${VERSION} to: $(jq -r '[.include[].name] | join(", ")' <<<"$matrix")"
+          {
+            echo "matrix=${matrix}"
+            echo "has-targets=${has}"
+            echo "family=${FAMILY}"
+            echo "toolchain=${toolchain}"
+          } >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: plan
+    if: needs.plan.outputs.has-targets == 'true'
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    permissions:
+      contents: write         # the Release lines
+      deployments: write      # the GitHub Deployment
+    strategy:
+      max-parallel: 1         # test before prod
+      fail-fast: true         # a failed test deploy stops prod
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    concurrency:
+      group: promote-${{ github.repository }}-${{ matrix.name }}
+      cancel-in-progress: false
+    steps:
+      - name: Require the workflow's own ref
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [ -z "$WF_REPO" ] || [ -z "$WF_SHA" ]; then
+            echo "::error::job.workflow_repository / job.workflow_sha is empty - cannot check out workspace-ci at its own ref (never falling back to main)"
+            exit 1
+          fi
+
+      - name: Check out workspace-ci at its own ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ws-ci
+          persist-credentials: false
+
+      - name: Move workspace-ci out of the workspace
+        run: |
+          set -euo pipefail
+          if [ -e "$RUNNER_TEMP/ws-ci" ]; then
+            echo "::error::$RUNNER_TEMP/ws-ci already exists"
+            exit 1
+          fi
+          mv "$GITHUB_WORKSPACE/.ws-ci" "$RUNNER_TEMP/ws-ci"
+          echo "workspace-ci resolved: ${{ job.workflow_repository }}@${{ job.workflow_sha }}"
+
+      - name: Check the target
+        env:
+          UUID: ${{ matrix.uuid }}
+          ENV_NAME: ${{ matrix.name }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$UUID" =~ ^[a-z0-9]{8,64}$ ]] || { echo "::error::the Coolify uuid is not a Coolify uuid (8-64 lowercase letters and digits)"; exit 1; }
+          case "$ENV_NAME" in test|prod) ;; *) echo "::error::environment must be test or prod"; exit 1 ;; esac
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version must look like v1.2.3"; exit 1; }
+          echo "deploying ${VERSION} to ${ENV_NAME}"
+
+      # Read before the deploy changes it: the version this one replaces.
+      - name: Read the version now deployed
+        id: previous
+        env:
+          UUID: ${{ matrix.uuid }}
+          BEARER: ${{ secrets.COOLIFY_TOKEN }}
+          CFID:   ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CFSEC:  ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: bash "$RUNNER_TEMP/ws-ci/scripts/read-app-tag.sh"
+
+      # Coolify's settings must be right before the deploy that starts the image listening on 80.
+      - name: Sync Coolify from build.yml
+        env:
+          UUID: ${{ matrix.uuid }}
+          FAMILY: ${{ needs.plan.outputs.family }}
+          TOOLCHAIN: ${{ needs.plan.outputs.toolchain }}
+          BEARER: ${{ secrets.COOLIFY_TOKEN }}
+          CFID:   ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CFSEC:  ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: bash "$RUNNER_TEMP/ws-ci/scripts/sync-coolify.sh"
+
+      # On failure the last line of this step's log is stage=<queued|image|deploying|health|version>.
+      - name: Deploy
+        id: deploy
+        env:
+          UUID: ${{ matrix.uuid }}
+          ENV_NAME: ${{ matrix.name }}
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          BEARER: ${{ secrets.COOLIFY_TOKEN }}
+          CFID:   ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CFSEC:  ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: bash "$RUNNER_TEMP/ws-ci/scripts/deploy-env.sh" --uuid "$UUID" --version "$VERSION" --env "$ENV_NAME" --repo "$GITHUB_REPOSITORY" --deployments
+
+      # Runs only after a successful deploy (no always()), and only for a deploy that was not superseded.
+      # A failure to write the line is a warning: the deploy stands.
+      - name: Record the version that was left
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ENV_NAME: ${{ matrix.name }}
+          VERSION: ${{ inputs.version }}
+          PREVIOUS: ${{ steps.previous.outputs.previous }}
+          OUTCOME: ${{ steps.deploy.outputs.outcome }}
+        run: |
+          set -uo pipefail
+          [ "${OUTCOME:-}" = ok ] || { echo "nothing to record: this deploy did not end as ok"; exit 0; }
+          [[ "${PREVIOUS:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "no previous version known; no 'left' line"; exit 0; }
+          [ "$PREVIOUS" != "$VERSION" ] || { echo "${VERSION} was redeployed; no 'left' line"; exit 0; }
+          gh release view "$PREVIOUS" >/dev/null 2>&1 || { echo "::notice::${PREVIOUS} has no Release; no 'left' line"; exit 0; }
+          bash "$RUNNER_TEMP/ws-ci/scripts/record.sh" --repo "$GITHUB_REPOSITORY" left "$ENV_NAME" "$PREVIOUS" "$VERSION" \
+            || echo "::warning::could not write the 'left' line on ${PREVIOUS}; the deploy stands"

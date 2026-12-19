@@ -16,8 +16,6 @@ import sys
 import tempfile
 import threading
 
-import yaml
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import test_release as tr  # noqa: E402  (the stub, the fixtures and the shims are shared)
@@ -25,7 +23,6 @@ import test_release as tr  # noqa: E402  (the stub, the fixtures and the shims a
 ROOT = os.path.join(HERE, "..", "..")
 DEPLOY = os.path.join(ROOT, "scripts", "deploy-env.sh")
 RECORD = os.path.join(ROOT, "scripts", "record.sh")
-WORKFLOW = os.path.join(ROOT, ".github", "workflows", "release.yml")
 VER = tr.VER
 FX = tr.FX
 NOTES = "## What's Changed\n* feat: a change\n"
@@ -291,31 +288,15 @@ def rows(port):
     r = run(port, ["--uuid", "app1uuid", "--version", VER, "--env", "stage", "--repo", "owner/repo"], script_path=DEPLOY)
     add("a bad --env is refused before any call", r["rc"] == 2 and not r["reqs"], r["out"])
 
-    # ---- release.yml: environments are not supported yet ----
-    steps = yaml.safe_load(open(WORKFLOW))["jobs"]["release"]["steps"]
-    names = [s.get("name", "") for s in steps]
-    n = "Refuse environments (not supported by this release workflow yet)"
-    found = [s for s in steps if s.get("name") == n]
-    add("environments-not-yet: a refusal step exists", len(found) == 1, str(names))
-    if found:
-        step = found[0]
-        add("environments-not-yet: it runs before anything is minted (before the guard, the promote and the tag)",
-            names.index(n) < names.index("Skip if this commit is already version-tagged") < names.index("Push git tag")
-            and names.index(n) > names.index("Read the build contract"), " | ".join(names))
-        add("environments-not-yet: it runs in contract mode", "inputs.contract" in str(step.get("if", "")), str(step.get("if")))
-        for label, val, fails in (("a non-empty environments output", '[{"name":"test","app":"abc12345","deploy":"auto"}]', True),
-                                  ("an empty output", "", False)):
-            tmp = tempfile.mkdtemp()
-            try:
-                p = os.path.join(tmp, "s.sh")
-                open(p, "w").write(step["run"])
-                r = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", p], env={"PATH": os.environ["PATH"], "ENVIRONMENTS": val},
-                                   capture_output=True, text=True)
-            finally:
-                shutil.rmtree(tmp)
-            add("environments-not-yet: %s %s" % (label, "fails with an ::error::" if fails else "passes"),
-                (r.returncode == 1 and "::error::" in r.stdout and "environments" in r.stdout) if fails else r.returncode == 0, r.stdout + r.stderr)
-        add("environments-not-yet: the step reads the contract output", "steps.contract.outputs.environments" in str(step.get("env", {})), str(step.get("env")))
+    # ---- the outcome the workflow reads to decide whether to write the "left" line ----
+    r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "running:healthy"}})
+    add("outcome=ok reaches GITHUB_OUTPUT on a good deploy", "outcome=ok" in r["output"].splitlines(), r["output"])
+    r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_tag": "v9.9.9"})
+    add("outcome=superseded when a newer tag took over (so no left line is written)", "outcome=superseded" in r["output"].splitlines()
+        and "outcome=ok" not in r["output"], r["output"])
+    r = deploy(port, releases=pend, script={"deployments": [(200, "failed")]})
+    add("no outcome output on a failed deploy", "outcome=" not in r["output"], r["output"])
+
     return checks
 
 

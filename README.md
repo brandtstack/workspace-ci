@@ -16,6 +16,7 @@ actually read.
 | `pr-title.yml` | conventional-commit check on the PR title |
 | `pr-review.yml` | one advisory Claude review comment per PR, authenticated by workload identity federation (no API key) |
 | `release.yml` | on merge to main: mint `vX.Y.Z`, promote the tested image, push the tag, create the GitHub Release, and (Coolify apps) deploy and mark it Latest once live |
+| `promote.yml` | deploys one version to the `test` and `prod` environments of a `build.yml` that has `environments`, on demand or right after a release, and records each deploy on the Release and as a GitHub Deployment |
 
 ## Inputs
 
@@ -72,7 +73,7 @@ credentials: `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`,
 `ANTHROPIC_SERVICE_ACCOUNT_ID`, and `ANTHROPIC_WORKSPACE_ID` (sent only when set). See
 *Automatic PR review*.
 
-### `release.yml` (4 inputs, 3 secrets)
+### `release.yml` (4 inputs, 3 secrets, 1 output)
 
 | Input | Type | Default | What it does |
 | --- | --- | --- | --- |
@@ -83,6 +84,22 @@ credentials: `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`,
 
 Secrets (all optional, but needed **together** to deploy): `COOLIFY_TOKEN`, `CF_ACCESS_CLIENT_ID`,
 `CF_ACCESS_CLIENT_SECRET`.
+
+Output `version`: the `vX.Y.Z` this run minted, or empty when it minted nothing (the commit was already tagged, so a
+re-run). Callers without `environments` can ignore it.
+
+### `promote.yml` (5 inputs, 3 secrets)
+
+| Input | Type | Default | What it does |
+| --- | --- | --- | --- |
+| `version` | string | required | The tag to deploy, `vX.Y.Z`. It must be a tag with a GitHub Release |
+| `environment` | string | `prod` | `test`, `prod`, or `auto`: every environment whose `deploy` is `auto`, test before prod |
+| `force` | boolean | `false` | Deploy a named environment even inside its deploy window |
+| `request-id` | string | `''` | Only so the caller can put it in its own `run-name`. Letters, digits, `_` and `-`, at most 64; otherwise unused |
+| `runner` | string | `'"ubuntu-latest"'` | JSON for `runs-on` |
+
+Secrets: the same three as `release.yml`. All three are needed; a missing one fails the run before any call.
+The deploy job asks for `contents: write` and `deployments: write`, so a caller's job that calls it must grant both.
 
 ## Consuming it
 
@@ -338,6 +355,81 @@ environments:
   test: { coolify-app: <uuid>, deploy: auto }
   prod: { coolify-app: <uuid>, deploy: manual, window: { days: mon-fri, from: "08:00", to: "16:00", tz: Europe/Oslo } }
 ```
+
+### Environments: `promote.yml`
+
+With `environments`, `release.yml` (still `contract: true`, no `coolify-app-uuid`) only mints the version, promotes the
+image, pushes the tag and creates the Release. It deploys nothing, and it asks for no new permission. The Release is
+created without a state line and is **not** Latest: the Latest Release is the version running in production, and only
+a successful `prod` deploy sets it. It returns the minted version as its `version` output, empty when it minted nothing.
+
+`promote.yml` does the deploying. Add a job to the caller's `ci.yml` that runs it for the `auto` environments, right
+after the release:
+
+```yaml
+  deploy:
+    needs: [release]
+    if: needs.release.outputs.version != ''
+    uses: brandtstack/workspace-ci/.github/workflows/promote.yml@<40-hex> # main
+    permissions: { contents: write, deployments: write }
+    with:
+      version: ${{ needs.release.outputs.version }}
+      environment: auto
+      runner: '["self-hosted","<label>"]'
+    secrets:
+      COOLIFY_TOKEN:           ${{ secrets.COOLIFY_TOKEN }}
+      CF_ACCESS_CLIENT_ID:     ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+```
+
+A re-run of an already-tagged commit has an empty `version`, so it deploys nothing. For an on-demand deploy, for
+example `prod` after `test`, add a `.github/workflows/deploy.yml` to the caller:
+
+```yaml
+name: deploy
+run-name: deploy ${{ inputs.version }} ${{ inputs.request-id }}
+on:
+  workflow_dispatch:
+    inputs:
+      version: { description: 'Tag to deploy, e.g. v1.2.3', required: true, type: string }
+      force: { description: 'Deploy even inside the deploy window', type: boolean, default: false }
+      request-id: { description: 'Optional id to find this run by', type: string, default: '' }
+jobs:
+  deploy:
+    uses: brandtstack/workspace-ci/.github/workflows/promote.yml@<40-hex> # main
+    permissions: { contents: write, deployments: write }
+    with:
+      version: ${{ inputs.version }}
+      environment: prod
+      force: ${{ inputs.force }}
+      request-id: ${{ inputs.request-id }}
+      runner: '["self-hosted","<label>"]'
+    secrets:
+      COOLIFY_TOKEN:           ${{ secrets.COOLIFY_TOKEN }}
+      CF_ACCESS_CLIENT_ID:     ${{ secrets.CF_ACCESS_CLIENT_ID }}
+      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+```
+
+Every guard runs before any Coolify call: the repository must have `environments`, the version must be a tag with a
+Release, and the environment must be in `build.yml`. A deploy then syncs the app's port and health check from the
+contract, deploys, waits for Coolify to report the deployment finished and the app running and healthy, and writes to
+the Release of that version. The lines, oldest first, above the generated notes:
+
+- `⏳ prod deploying` while it runs, then in its place `✅ prod <time>`, or `❌ prod deploy failed <time> (<stage>)`
+  with the stage the deploy stopped at, or `⏸ prod superseded by <tag>` when a newer deploy took over
+- `↩ left prod <time> (now vX.Y.Z)` on the Release of the version that was running before, when it was a different
+  version and has a Release
+- a successful `prod` deploy also makes that Release the Latest one
+
+Every deploy is also a GitHub Deployment on the repository, in the environment `test` or `production`: `in_progress`
+while it runs, then `success` or `failure`. Rolling back is deploying an older version: the same lines are written
+and the older Release becomes Latest again.
+
+The `window` on `prod` is a time range in which an on-demand `prod` deploy is refused, with `inside deploy window` in
+the error, unless `force` is set. `days` is a day or an inclusive range such as `mon-fri`, and a range may wrap
+(`fri-mon`); `from` is inclusive and `to` is exclusive, in the window's `tz`. The window never applies to `auto`, which
+is what a merge does. A `tz` the runner does not know counts as inside, so only `force` gets past it. A window that
+runs past midnight (`from` later than `to`) matches nothing: split it over two days.
 
 Rolling back across a port change (an app's first contract release moved it to 80) is not a plain tag
 swap: PATCH `ports_exposes` and the health check back to the old values first.

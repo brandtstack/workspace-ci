@@ -29,6 +29,9 @@ jobs:
       - name: Offline tests for the deploy and record scripts
         run: |
           "$RUNNER_TEMP/venv/bin/python" tests/release/test_deploy_env.py
+      - name: Offline tests for promote.yml and its scripts
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" tests/release/test_promote.py
       - name: Offline tests for app.yml's govulncheck steps
         run: |
           "$RUNNER_TEMP/venv/bin/python" tests/app/test_govulncheck.py

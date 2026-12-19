@@ -29,6 +29,12 @@ on:
       # the contract's family (spec D6: Coolify follows the repo; hand edits are overwritten on every
       # release). coolify-app-uuid must then be empty: one source for the target.
       contract: { type: boolean, default: false }
+    outputs:
+      # The version this run minted (vX.Y.Z), or empty when it minted nothing (the commit was already tagged: a
+      # re-run). A caller whose build.yml has `environments` passes it to promote.yml in its next job.
+      version:
+        description: The version minted by this run, empty when nothing was minted
+        value: ${{ jobs.release.outputs.version }}
     secrets:
       # All three are required together to reach the Coolify API: the CF pair
       # gets past Cloudflare Access at the edge, the bearer authenticates to
@@ -43,6 +49,9 @@ permissions:
 jobs:
   release:
     runs-on: ${{ fromJSON(inputs.runner) }}
+    outputs:
+      # Set only when this run pushed the tag; the tag step is skipped on an already-tagged commit.
+      version: ${{ steps.tag.outcome == 'success' && steps.ver.outputs.version || '' }}
     permissions:
       contents: write       # push the tag
       packages: write       # retag in GHCR
@@ -103,26 +112,18 @@ jobs:
         if: inputs.contract
         run: bash "$RUNNER_TEMP/ws-ci/contract/read.sh" .github/build.yml
 
-      # The contract can name environments (test, prod), but this workflow deploys one app. Until it deploys
-      # them, refuse before anything is minted rather than ship to the wrong place or skip a stage silently.
-      - name: Refuse environments (not supported by this release workflow yet)
-        if: inputs.contract
-        env:
-          ENVIRONMENTS: ${{ steps.contract.outputs.environments }}
-        run: |
-          if [ -n "${ENVIRONMENTS:-}" ]; then
-            echo "::error::build.yml names environments, which this release workflow does not support yet. Nothing was minted, promoted or deployed."
-            exit 1
-          fi
-
       # The one place the Coolify target is decided; every Coolify step below reads steps.target.outputs.uuid.
       # Legacy mode: the coolify-app-uuid input, unchanged. Contract mode: build.yml's coolify-app.
+      # A contract with `environments` has no target here: the uuid stays empty, so every Coolify step below is
+      # skipped. This workflow then only mints the version, promotes the image, tags and creates the Release;
+      # promote.yml deploys (recording a GitHub Deployment needs a scope this workflow must not ask for).
       - name: Resolve the Coolify target
         id: target
         env:
           CONTRACT: ${{ inputs.contract }}
           INPUT_UUID: ${{ inputs.coolify-app-uuid }}
           APPS: ${{ steps.contract.outputs.coolify-app }}
+          ENVIRONMENTS: ${{ steps.contract.outputs.environments }}
           FAMILY: ${{ steps.contract.outputs.family }}
           NODE: ${{ steps.contract.outputs.node }}
           GO: ${{ steps.contract.outputs.go }}
@@ -135,6 +136,15 @@ jobs:
           if [ -n "$INPUT_UUID" ]; then
             echo "::error::contract: true takes the Coolify app from .github/build.yml; drop the coolify-app-uuid input"
             exit 1
+          fi
+          if [ -n "${ENVIRONMENTS:-}" ]; then
+            if [ -n "$APPS" ]; then
+              echo "::error::build.yml names both coolify-app and environments"
+              exit 1
+            fi
+            echo "uuid=" >> "$GITHUB_OUTPUT"
+            echo "contract has environments: this release deploys nothing; promote.yml deploys"
+            exit 0
           fi
           # The toolchain picks the Coolify settings for a custom app (the sync step): the contract names exactly
           # one of node and go for custom (validate.jq), and next/spa/go carry theirs by family.
@@ -597,13 +607,18 @@ jobs:
           VER:  ${{ steps.v.outputs.version }}
           SKIP: ${{ steps.guard.outputs.skip }}
           WAIT: ${{ inputs.publish-image && steps.target.outputs.uuid != '' }}
+          ENVIRONMENTS: ${{ steps.contract.outputs.environments }}
         run: |
           set -euo pipefail
           if gh release view "$VER" >/dev/null 2>&1; then
             echo "Release ${VER} exists"
             exit 0
           fi
-          if [ "$SKIP" = "true" ]; then
+          if [ -n "${ENVIRONMENTS:-}" ]; then
+            # No state line, and never Latest: the Latest Release is the version in production, and only a
+            # successful prod deploy (promote.yml) sets it. The deploy lines are added by that workflow.
+            : > "$RUNNER_TEMP/notes.md"; latest="--latest=false"
+          elif [ "$SKIP" = "true" ]; then
             printf '%s\n' "❔ created on re-run; deploy state not checked" > "$RUNNER_TEMP/notes.md"; latest="--latest=false"
           elif [ "$WAIT" = "true" ]; then
             printf '%s\n' "⏳ deploying" > "$RUNNER_TEMP/notes.md"; latest="--latest=false"
