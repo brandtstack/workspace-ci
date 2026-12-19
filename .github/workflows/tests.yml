@@ -79,7 +79,8 @@ jobs:
       - name: Contract reader reads the environments fixture and rejects the bad one
         run: |
           set -u
-          out="$(bash contract/read.sh fixtures/environments/.github/build.yml)"
+          # Without GITHUB_OUTPUT the reader prints its outputs; on a runner it would append them to that file.
+          out="$(env -u GITHUB_OUTPUT bash contract/read.sh fixtures/environments/.github/build.yml)"
           echo "$out"
           case "$out" in *'environments=[{"name":"test"'*'{"name":"prod"'*) ;; *) echo "::error::environments output missing or out of order"; exit 1 ;; esac
           rc=0
