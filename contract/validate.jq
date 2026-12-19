@@ -104,7 +104,7 @@ def bools: ["prisma","dotenvx","integration","private-registry","migrate","skip-
                   elif ($e.value["coolify-app"] | baduuid) then ($e.value["coolify-app"] | uuiderr("\($p).coolify-app"))
                   else empty end),
                  (if ($e.value | has("deploy") | not) then "\($p).deploy: required"
-                  elif (["auto","manual"] | index($e.value.deploy)) == null then "\($p).deploy: must be auto or manual"
+                  elif $e.value.deploy != "auto" and $e.value.deploy != "manual" then "\($p).deploy: must be auto or manual"
                   else empty end),
                  (if ($e.value | has("window")) then
                     (if $e.key != "prod" then "\($p).window: only allowed on prod"
