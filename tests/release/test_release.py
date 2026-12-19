@@ -91,6 +91,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
         Stub.patches.append(body)
         code = s.get("patch_code", 200)
+        if "fail_patch_at" in s and len(Stub.patches) - 1 == s["fail_patch_at"]:
+            code = s.get("fail_patch_code", 422)   # only the N-th PATCH (0-based) is refused
         if code != 200 and "fail_body" in s:
             return self.raw(code, s["fail_body"])
         if code == 200:
@@ -345,18 +347,13 @@ def rows(port):
     add("Sync is gated on contract mode, guard skip == 'false', publish-image and a target",
         all(x in sy for x in ("inputs.contract", "steps.guard.outputs.skip == 'false'", "inputs.publish-image",
                               "steps.target.outputs.uuid != ''")), sy)
-    # The deploy script lives in the workspace-ci checkout, so the checkout steps also run for a non-contract caller
-    # that deploys (a coolify-app-uuid and publish-image); a tag-only caller still gets none of them.
-    for n in ("Read the build contract", "Refuse environments (not supported by this release workflow yet)"):
+    for n in ("Require the workflow's own ref", "Check out workspace-ci at its own ref", "Move workspace-ci out of the workspace", "Read the build contract",
+              "Refuse environments (not supported by this release workflow yet)"):
         add("contract-only step: %s" % n, steps[n].get("if") == "inputs.contract", str(steps[n].get("if")))
-    for n in ("Require the workflow's own ref", "Check out workspace-ci at its own ref", "Move workspace-ci out of the workspace"):
-        add("checkout step: %s runs for contract mode and for a deploying non-contract caller only" % n,
-            steps[n].get("if") == "${{ inputs.contract || (inputs.coolify-app-uuid != '' && inputs.publish-image) }}", str(steps[n].get("if")))
     add("target step always runs (legacy callers read it too)", "if" not in steps["Resolve the Coolify target"], "")
     raw = open(WORKFLOW).read().split("jobs:", 1)[1]
     add("no Coolify step reads the coolify-app-uuid input directly (only the target step does)",
-        raw.count("inputs.coolify-app-uuid") == 4,   # the target step, and the three checkout steps' guard
-        str(raw.count("inputs.coolify-app-uuid")))
+        raw.count("inputs.coolify-app-uuid") == 1, str(raw.count("inputs.coolify-app-uuid")))
 
     # The step list is the legacy path too: custom support adds no step and removes none.
     # (the two "" are the checkout and login-action steps, which have `uses` and no name)

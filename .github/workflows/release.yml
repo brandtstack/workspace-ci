@@ -68,7 +68,7 @@ jobs:
       # Runs before anything is minted, so a bad contract fails with no tag and no image promoted
       # (the Coolify sync, further down, also runs before the promote and the tag).
       - name: Require the workflow's own ref
-        if: ${{ inputs.contract || (inputs.coolify-app-uuid != '' && inputs.publish-image) }}
+        if: inputs.contract
         env:
           WF_REPO: ${{ job.workflow_repository }}
           WF_SHA: ${{ job.workflow_sha }}
@@ -79,7 +79,7 @@ jobs:
           fi
 
       - name: Check out workspace-ci at its own ref
-        if: ${{ inputs.contract || (inputs.coolify-app-uuid != '' && inputs.publish-image) }}
+        if: inputs.contract
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
@@ -88,7 +88,7 @@ jobs:
           persist-credentials: false
 
       - name: Move workspace-ci out of the workspace
-        if: ${{ inputs.contract || (inputs.coolify-app-uuid != '' && inputs.publish-image) }}
+        if: inputs.contract
         run: |
           set -euo pipefail
           if [ -e "$RUNNER_TEMP/ws-ci" ]; then

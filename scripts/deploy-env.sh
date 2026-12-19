@@ -1,46 +1,41 @@
 #!/usr/bin/env bash
-# deploy-env.sh --uuid COOLIFY_UUID --version vX.Y.Z --env test|prod --repo OWNER/NAME [--record legacy|append] [--deployments]
+# deploy-env.sh --uuid COOLIFY_UUID --version vX.Y.Z --env test|prod --repo OWNER/NAME [--deployments]
 #
-# Deploys one Coolify app at one version and waits for the outcome: the logic release.yml's four Coolify steps used
-# to hold inline. Credentials and endpoints come from the environment, never argv: BEARER, CFID, CFSEC, GH_TOKEN,
+# Deploys one Coolify app at one version and waits for the outcome, and records it on the Release (scripts/record.sh).
+# Used by promote.yml; release.yml keeps its own inline steps. Credentials and endpoints come from the environment, never argv: BEARER, CFID, CFSEC, GH_TOKEN,
 # COOLIFY_API (default the public Access-gated endpoint; tests point it at a stub), POLL_INTERVAL (10), POLL_TIMEOUT (600).
 #
-# Order is load-bearing and is the order the inline steps had:
+# Order is load-bearing:
 #   1. PATCH /applications/UUID/envs/bulk   APP_VERSION upsert          } stage queued
 #   2. PATCH /applications/UUID             docker_registry_image_tag   } stage image   (so /deploy sees the tag:
 #   3. POST  /deploy?uuid=UUID                                          } stage queued   /deploy rejects docker_tag
 #   4. GET   /deployments/DEP, polled       until terminal               stage deploying  without pull_request_id)
-#   5. GET   /applications/UUID             tag (and, in append mode, status)   stages health, version
+#   5. GET   /applications/UUID             tag and status                       stages health, version
 # The base URL is the public, Cloudflare-Access-gated endpoint: a GitHub-hosted runner cannot reach Coolify's loopback.
 #
-# Exit 0 only when Coolify's deployment is "finished" AND the app's tag is the version AND, in append mode, the app's
+# Exit 0 only when Coolify's deployment is "finished" AND the app's tag is the version AND the app's
 # status starts with "running" and does not contain "unhealthy". Everything goes through the Coolify API: the app
 # itself is never contacted. A tag that is no longer the version means a newer merge took over: superseded, exit 0.
 # On failure: exit 1 and "stage=<queued|image|deploying|health|version>" is the LAST line of stdout.
 #
-# --record legacy: the single-target Release text exactly as release.yml wrote it (replace the first line, --latest
-#   on success); the status field is not consulted. Failures before the deployment is queued write nothing: the
-#   workflow's own "deploy never started" step labels those.
-# --record append: scripts/record.sh lines, one per env.
-# --deployments: passed to record.sh (append mode only).
+# The Release gets scripts/record.sh lines: pending first, then ok, failed or superseded.
+# --deployments: passed to record.sh (mirrors the outcome as a GitHub Deployment).
 #
 # Response bodies can echo env values: only HTTP codes and a sanitised one-line message are ever printed.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-uuid=""; VER=""; env_name=""; repo=""; mode=legacy; deployments=false
+uuid=""; VER=""; env_name=""; repo=""; deployments=false
 while [ $# -gt 0 ]; do
   case "$1" in
     --uuid) uuid="${2:?--uuid needs a value}"; shift 2 ;;
     --version) VER="${2:?--version needs a value}"; shift 2 ;;
     --env) env_name="${2:?--env needs a value}"; shift 2 ;;
     --repo) repo="${2:?--repo needs a value}"; shift 2 ;;
-    --record) mode="${2:?--record needs a value}"; shift 2 ;;
     --deployments) deployments=true; shift ;;
     *) echo "deploy-env.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
-case "$mode" in legacy|append) ;; *) echo "deploy-env.sh: --record must be legacy or append" >&2; exit 2 ;; esac
 case "$env_name" in test|prod) ;; *) echo "deploy-env.sh: --env must be test or prod" >&2; exit 2 ;; esac
 [[ "$uuid" =~ ^[A-Za-z0-9]+$ ]] || { echo "deploy-env.sh: --uuid is missing or not a Coolify uuid" >&2; exit 2; }
 [ -n "$VER" ] || { echo "deploy-env.sh: --version is required" >&2; exit 2; }
@@ -70,8 +65,7 @@ trap 'rm -rf "$T"' EXIT
 
 # ---- the Release record ----
 dep_id=""
-rec() {   # rec KIND [DETAIL]: append mode only
-  [ "$mode" = append ] || return 0
+rec() {   # rec KIND [DETAIL]
   local opts=(--repo "$repo")
   if [ "$deployments" = true ]; then opts+=(--deployments); [ -z "$dep_id" ] || opts+=(--deployment-id "$dep_id"); fi
   local out
@@ -80,32 +74,8 @@ rec() {   # rec KIND [DETAIL]: append mode only
   case "$1" in pending) dep_id="$(printf '%s\n' "$out" | sed -n 's/^deployment_id=\([0-9][0-9]*\)$/\1/p' | tail -n1)" ;; esac
 }
 
-set_state() {   # legacy: set_state LINE [--latest]: replace the Release's state line (or prepend one), keep the notes.
-  if ! gh release view "$VER" --json body -q .body > "$T/raw.md" 2>/dev/null; then
-    # The Create step failed: make the Release here, so a good deploy is still recorded.
-    printf '%s\n' "$1" > "$T/new.md"
-    gh release create "$VER" --verify-tag --generate-notes --title "$VER" \
-      --latest=false --notes-file "$T/new.md"
-    if [ -n "${2:-}" ]; then gh release edit "$VER" "$2"; fi
-    echo "Release ${VER} (created late): $1"
-    return 0
-  fi
-  # gh adds a trailing newline; drop trailing blank lines so edits never accumulate them
-  awk 'NF{for(;n>0;n--)print "";print;next}{n++}' "$T/raw.md" > "$T/body.md"
-  if head -n1 "$T/body.md" | grep -qE '^(⏳|✅|❌|❔|⏸|↩)'; then
-    tail -n +2 "$T/body.md" > "$T/rest.md"
-  else
-    cp "$T/body.md" "$T/rest.md"
-  fi
-  { printf '%s\n' "$1"; cat "$T/rest.md"; } > "$T/new.md"
-  gh release edit "$VER" --notes-file "$T/new.md" ${2:+"$2"}
-  echo "Release ${VER}: $1"
-}
-
-fail() {   # fail STAGE [LEGACY_STATE_LINE]: record, print the stage LAST, exit 1
-  if [ "$mode" = append ]; then rec failed "$1"
-  elif [ -n "${2:-}" ]; then set_state "$2"
-  fi
+fail() {   # fail STAGE: record, print the stage LAST, exit 1
+  rec failed "$1"
   echo "stage=$1"
   exit 1
 }
@@ -193,10 +163,10 @@ done
 echo "deployment ${DEP} ended: ${status}"
 if [ "$status" = "timeout" ]; then
   echo "::error::Coolify deployment ${DEP} did not finish within ${POLL_TIMEOUT}s."
-  fail deploying "❔ deploy state unknown (timeout)"
+  fail deploying
 fi
 
-# ---- the app record: tag (compared raw inside jq; `shown` is for display only) and, in append mode, status ----
+# ---- the app record: tag (compared raw inside jq; `shown` is for display only) and status ----
 tag_state=none
 shown=""
 health=bad
@@ -221,32 +191,26 @@ case "$tag_state" in
   *)
     if [ "$status" = "finished" ]; then
       echo "::error::Coolify returned a malformed app record; ${VER} was not marked live."
-      fail version "❔ deploy state unknown (malformed app record)"
+      fail version
     fi ;;
 esac
 if [ "$tag_state" = "moved" ]; then
-  if [ "$mode" = append ]; then rec superseded "${shown:-a newer version}"; else set_state "⏸ superseded by ${shown:-a newer version}"; fi
+  rec superseded "${shown:-a newer version}"
   echo "deployment ${DEP} ended '${status}'; the app has moved on to ${shown:-a newer version}"
   exit 0
 fi
 if [ "$status" != "finished" ]; then
   echo "::error::Coolify deployment ${DEP} ended '${status}'; ${VER} is not in production."
-  fail deploying "❌ deploy failed (${status})"
+  fail deploying
 fi
-if [ "$mode" = append ]; then
-  # Only the Coolify API is asked: the app itself is never contacted.
-  if [ "$tag_state" != same ]; then
-    echo "::error::finished, but the app's image tag could not be confirmed as ${VER}."
-    fail version
-  fi
-  if [ "$health" != ok ]; then
-    echo "::error::finished, but the app's status is '${appstatus:-unreadable}', not running and healthy."
-    fail health
-  fi
-  rec ok
-  exit 0
+# Only the Coolify API is asked: the app itself is never contacted.
+if [ "$tag_state" != same ]; then
+  echo "::error::finished, but the app's image tag could not be confirmed as ${VER}."
+  fail version
 fi
-# A failed read or absent tag after a finished deploy is still a finished deploy.
-[ "$tag_state" != "none" ] || echo "::warning::could not read the app's image tag; marking ${VER} live"
-set_state "✅ live in production $(date -u +%Y-%m-%dT%H:%M:%SZ)" --latest
+if [ "$health" != ok ]; then
+  echo "::error::finished, but the app's status is '${appstatus:-unreadable}', not running and healthy."
+  fail health
+fi
+rec ok
 exit 0

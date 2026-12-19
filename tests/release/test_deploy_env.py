@@ -77,9 +77,9 @@ def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=N
         shutil.rmtree(base)
 
 
-def deploy(port, mode="append", env_name="test", extra=(), **kw):
+def deploy(port, env_name="test", extra=(), **kw):
     return run(port, ["--uuid", "app1uuid", "--version", VER, "--env", env_name, "--repo", "owner/repo",
-                      "--record", mode, *extra], script_path=DEPLOY, **kw)
+                      *extra], script_path=DEPLOY, **kw)
 
 
 def record(port, kind, env_name, version, detail=None, extra=(), **kw):
@@ -192,7 +192,7 @@ def rows(port):
     add("deployments: a failing Deployments API leaves the Release line written and only warns",
         r["rc"] == 0 and lines(r)[0].startswith("✅ prod ") and "::warning::" in r["out"], r["out"] + body(r))
 
-    # ---- deploy-env.sh, append mode ----
+    # ---- deploy-env.sh ----
     pend = rel(NOTES)
     r = deploy(port, releases=pend, script={"deployments": [(200, "in_progress"), (200, "finished")],
                                             "app_override": {"status": "running:healthy"}})
@@ -237,6 +237,11 @@ def rows(port):
     r = deploy(port, releases=pend, script={"patch_code": 422, "fail_body": b'{"message":"nope"}'})
     add("append: a refused APP_VERSION upsert is stage=queued, ❌ line (queued)",
         r["rc"] == 1 and r["stdout"].rstrip("\n").endswith("stage=queued") and "(queued)" in lines(r)[0], r["out"] + body(r))
+    r = deploy(port, releases=pend, script={"fail_patch_at": 1, "fail_body": b'{"message":"nope"}'})
+    add("append: a refused image tag PATCH is stage=image, no /deploy call, ❌ line (image)",
+        r["rc"] == 1 and r["stdout"].rstrip("\n").endswith("stage=image") and "(image)" in lines(r)[0]
+        and not [x for x in r["reqs"] if x[1].startswith("/api/v1/deploy")]
+        and len(tr.Stub.patches) == 2, r["out"] + body(r) + json.dumps(r["reqs"]))
     r = deploy(port, releases=pend, script={"deploy_code": 422, "fail_body": b'{"message":"nope"}'})
     add("append: a refused /deploy is stage=queued", r["rc"] == 1 and r["stdout"].rstrip("\n").endswith("stage=queued"), r["out"])
     r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "running:healthy"}},
@@ -250,74 +255,36 @@ def rows(port):
                script={"deployments": [(200, "finished")], "app_override": {"status": "running:healthy"}})
     add("append prod finished marks Latest", r["rc"] == 0 and r["rel"][VER]["latest"], json.dumps(r["calls"]))
 
-    # ---- deploy-env.sh, legacy mode: the Release text and the calls release.yml's inline steps produced ----
-    dep = rel("⏳ deploying\n" + NOTES)
-
-    def first(r):
-        return body(r).split("\n", 1)[0]
-
-    r = deploy(port, "legacy", releases=dep, script={"deployments": [(200, "in_progress"), (200, "finished")], "app_override": {"status": "exited"}})
-    add("legacy-single-target-unchanged finished: ✅ live line + Latest, notes kept, the status field not consulted",
-        r["rc"] == 0 and first(r).startswith("✅ live in production 20") and r["rel"][VER]["latest"] and body(r).split("\n", 1)[1].strip() == NOTES.strip()
-        and re.fullmatch(r"✅ live in production \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", first(r)), r["out"] + body(r))
-    add("legacy: same Coolify calls in the same order",
-        [m for m, _ in r["reqs"]] == ["PATCH", "PATCH", "POST", "GET", "GET", "GET"]
-        and r["reqs"][1][1].endswith("/applications/app1uuid") and r["reqs"][3][1].endswith("/deployments/dep-1")
-        and r["reqs"][-1][1].endswith("/applications/app1uuid")
-        and r["reqs"][0][1].endswith("/envs/bulk") and r["reqs"][2][1].endswith("/deploy?uuid=app1uuid"), json.dumps(r["reqs"]))
-    r = deploy(port, "legacy", releases=dep, script={"deployments": [(200, "failed")]})
-    add("legacy-single-target-unchanged failed: ❌ deploy failed (failed), not Latest, exit 1, stage=deploying last",
-        r["rc"] == 1 and first(r) == "❌ deploy failed (failed)" and not r["rel"][VER]["latest"]
-        and r["stdout"].rstrip("\n").endswith("stage=deploying"), r["out"] + body(r))
-    r = deploy(port, "legacy", releases=dep, env={"POLL_TIMEOUT": "1", "POLL_INTERVAL": "1"}, script={"deployments": [(200, "in_progress")]})
-    add("legacy-single-target-unchanged timeout: ❔ deploy state unknown (timeout), exit 1",
-        r["rc"] == 1 and first(r) == "❔ deploy state unknown (timeout)" and not r["rel"][VER]["latest"], r["out"] + body(r))
-    r = deploy(port, "legacy", releases=dep, script={"deployments": [(200, "finished")], "app_tag": "v9.9.9"})
-    add("legacy-single-target-unchanged superseded: ⏸ superseded by <tag>, not Latest, exit 0",
-        r["rc"] == 0 and first(r) == "⏸ superseded by v9.9.9" and not r["rel"][VER]["latest"], r["out"] + body(r))
-    r = deploy(port, "legacy", releases=dep, script={"deployments": [(200, "cancelled-by-user")], "app_tag": "v1.2.4"})
-    add("legacy: cancelled because a newer merge took over is superseded, exit 0", r["rc"] == 0 and first(r) == "⏸ superseded by v1.2.4", r["out"] + body(r))
-    r = deploy(port, "legacy", script={"deployments": [(200, "finished")]})
-    add("legacy: no Release yet: created late, live + Latest", r["rc"] == 0 and r["rel"][VER]["latest"] and first(r).startswith("✅ live"), json.dumps(r["calls"]))
-    r = deploy(port, "legacy", releases=dep, script={"deployments": [(200, "finished")], "app_code": 500})
-    add("legacy: an unreadable app record after finished still warns and marks live",
-        r["rc"] == 0 and "::warning::" in r["out"] and first(r).startswith("✅ live"), r["out"] + body(r))
-    r = deploy(port, "legacy", releases=dep, script={"deployments": [(200, "finished")], "app_raw": b"<html>x</html>"})
-    add("legacy: a malformed app record is ❔ and exit 1 (stage=version)",
-        r["rc"] == 1 and first(r) == "❔ deploy state unknown (malformed app record)" and r["stdout"].rstrip("\n").endswith("stage=version"), r["out"] + body(r))
-    r = deploy(port, "legacy", releases=dep, script={"patch_code": 422, "fail_body": b'{"message":"nope"}'})
-    add("legacy: a failure before the deploy is queued writes nothing to the Release (the workflow's own step labels it)",
-        r["rc"] == 1 and not [c for c in r["calls"] if c[:2] == ["release", "edit"]] and r["stdout"].rstrip("\n").endswith("stage=queued"), r["out"])
-    r = deploy(port, "legacy", releases=dep, script={"deploy": {"deployments": [{"message": "queued"}]}})
-    add("legacy: no deployment_uuid: exit 1, queued=true recorded, no Release write",
-        r["rc"] == 1 and "queued=true" in r["output"] and "deployment_uuid=" not in r["output"]
-        and not [c for c in r["calls"] if c[:2] == ["release", "edit"]], r["out"] + r["output"])
-
     # ---- no body leak, sanitising, cleanup ----
     planted = FX["PLANTED"]
-    for mode in ("legacy", "append"):
-        for key, kind in (("patch_code", "env"), ("deploy_code", "deploy")):
-            for label, raw in (("json", json.dumps({"message": "refused-msg", "data": [{"key": "X", "value": planted}]}).encode()),
-                               ("not-json", ("<html>" + planted + "</html>").encode()),
-                               ("message-is-object", json.dumps({"message": {"value": planted}}).encode()),
-                               ("multi-doc", b'{"message":"a"}{"message":"::add-mask::' + planted.encode() + b'"}')):
-                r = deploy(port, mode, releases=dep, script={key: 422, "fail_body": raw})
-                blob = r["out"] + r["argv"] + json.dumps(r["calls"]) + json.dumps(r["rel"])
-                add("no-body-leak: %s, %s call, %s failure: code printed, no body, no response file left" % (mode, kind, label),
-                    r["rc"] == 1 and "422" in r["out"] and planted not in blob and "\n::add-mask::" not in r["out"]
-                    and not [f for f in r["left"] if f.endswith(".json")] and (label != "json" or "refused-msg" in r["out"]), r["out"])
-    r = deploy(port, "append", releases=pend, script={"deployments": [(200, "in_progress"), (200, "finished")], "app_override": {"status": "running:healthy"}})
+    for key, kind in (("patch_code", "env"), ("deploy_code", "deploy")):
+        for label, raw in (("json", json.dumps({"message": "refused-msg", "data": [{"key": "X", "value": planted}]}).encode()),
+                           ("not-json", ("<html>" + planted + "</html>").encode()),
+                           ("message-is-object", json.dumps({"message": {"value": planted}}).encode()),
+                           ("multi-doc", b'{"message":"a"}{"message":"::add-mask::' + planted.encode() + b'"}')):
+            r = deploy(port, releases=pend, script={key: 422, "fail_body": raw})
+            blob = r["out"] + r["argv"] + json.dumps(r["calls"]) + json.dumps(r["rel"])
+            add("no-body-leak: %s call, %s failure: code printed, no body, no response file left" % (kind, label),
+                r["rc"] == 1 and "422" in r["out"] and planted not in blob and "\n::add-mask::" not in r["out"]
+                and not [f for f in r["left"] if f.endswith(".json")] and (label != "json" or "refused-msg" in r["out"]), r["out"])
+    for label, raw in (("json", json.dumps({"message": "refused-msg", "data": [{"key": "X", "value": planted}]}).encode()),
+                       ("not-json", ("<html>" + planted + "</html>").encode())):
+        r = deploy(port, releases=pend, script={"fail_patch_at": 1, "fail_body": raw})
+        blob = r["out"] + r["argv"] + json.dumps(r["calls"]) + json.dumps(r["rel"])
+        add("no-body-leak: the tag PATCH, %s failure: code printed, no body" % label,
+            r["rc"] == 1 and "422" in r["out"] and planted not in blob and (label != "json" or "refused-msg" in r["out"]), r["out"])
+    r = deploy(port, releases=pend, script={"deployments": [(200, "in_progress"), (200, "finished")], "app_override": {"status": "running:healthy"}})
     blob = r["out"] + r["argv"] + json.dumps(r["calls"]) + json.dumps(r["rel"])
     add("no-body-leak: a successful run leaks nothing from the Coolify bodies", planted not in blob, "planted value found")
-    r = deploy(port, "append", releases=pend, script={"deployments": [(200, "failed")]})
+    r = deploy(port, releases=pend, script={"deployments": [(200, "failed")]})
     add("no response file outlives a run (failure path)", not r["left"], str(r["left"]))
     hostile = "v ##[add-mask]tok %0A::warning::x\n::notice::y"
     clean = lambda out: "##[" not in out and "%0A" not in out and "\n::warning::" not in out and "\n::notice::" not in out
-    r = deploy(port, "legacy", releases=dep, script={"app_tag": hostile})
+    r = deploy(port, releases=pend, script={"app_tag": hostile})
     add("safe-log: a hostile image tag is sanitised in the log and the Release", r["rc"] == 0 and clean(r["out"]) and clean(body(r)) and "superseded" in body(r), r["out"] + body(r))
-    r = deploy(port, "legacy", releases=dep, script={"deployments": [(200, hostile), (200, "finished")]})
+    r = deploy(port, releases=pend, script={"deployments": [(200, hostile), (200, "finished")], "app_override": {"status": "running:healthy"}})
     add("safe-log: a hostile polled status is sanitised", r["rc"] == 0 and clean(r["out"]), r["out"])
-    r = deploy(port, "append", releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": hostile}})
+    r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": hostile}})
     add("safe-log: a hostile app status is sanitised", r["rc"] == 1 and clean(r["out"]), r["out"])
     r = run(port, ["--uuid", "app1uuid", "--version", VER, "--env", "test", "--repo", "owner/repo"], script_path=DEPLOY, env={"BEARER": ""})
     add("missing Coolify secrets: exit 1 before any call, stage=queued last", r["rc"] == 1 and not r["reqs"] and r["stdout"].rstrip("\n").endswith("stage=queued"), r["out"])
