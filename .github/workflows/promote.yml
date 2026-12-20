@@ -145,9 +145,12 @@ jobs:
                 [ "$rc" = 0 ] || echo "::error::the deploy window could not be evaluated"
                 # Every range, "days from-to" each, comma separated; a zone is appended to each range only when the
                 # zones differ. The window is the contract's list of ranges (a single map is read as a list of one).
-                what="$(jq -r '[if type == "array" then .[] else . end] as $r
+                # Each field is cut to a safe character class and 40 characters, like in-window.sh's own message: tz
+                # is free text, and a line break in it would start a workflow command in the log.
+                what="$(jq -r 'def s: tostring | gsub("[^A-Za-z0-9_+/.:-]"; "?") | .[0:40];
+                  [if type == "array" then .[] else . end] as $r
                   | ($r | map(.tz) | unique | length > 1) as $tz
-                  | $r | map("\(.days) \(.from)-\(.to)" + (if $tz then " \(.tz)" else "" end)) | join(", ")' <<<"$window" 2>/dev/null || true)"
+                  | $r | map("\(.days | s) \(.from | s)-\(.to | s)" + (if $tz then " \(.tz | s)" else "" end)) | join(", ")' <<<"$window" 2>/dev/null || true)"
                 [ -n "$what" ] || what="the window"
                 if [ "$FORCE" = true ]; then
                   echo "::notice::inside deploy window (${what}); continuing because force is set"

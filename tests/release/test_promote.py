@@ -288,6 +288,10 @@ def rows(port):
     r = plan(port, ENVIRONMENTS=envs(window=[WIN, dict(lwin[1], tz="UTC")]), DEPLOY_WINDOW_NOW=str(ep(*MON, 10, 0)))
     add("window list: ranges in different zones each name their zone",
         r["rc"] == 1 and "inside deploy window (mon-fri 08:00-16:30 Europe/Oslo, sat 10:00-18:00 UTC)" in r["out"], r["out"])
+    r = plan(port, ENVIRONMENTS=envs(window=[WIN, dict(lwin[1], tz="Mars/Base\n::warning::injected")]), DEPLOY_WINDOW_NOW=str(ep(*SAT, 19, 0)))
+    add("window list: a line break in a zone never reaches the log as a workflow command",
+        r["rc"] == 1 and "inside deploy window" in r["out"]
+        and not any(l.startswith("::warning::injected") for l in r["out"].splitlines()), r["out"])
     r = plan(port, ENVIRONMENTS=envs(window=[WIN, dict(lwin[1], tz="Mars/Base")]), DEPLOY_WINDOW_NOW=str(ep(*SAT, 19, 0)))
     add("window list: one range that cannot be evaluated fails closed even when the other is outside",
         r["rc"] == 1 and "time zone" in r["out"] and "inside deploy window" in r["out"], r["out"])
