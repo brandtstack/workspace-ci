@@ -384,9 +384,9 @@ def rows(port):
     # ---- a failed or cancelled deploy puts the app's tag back ----
     OLDV = "v1.2.2"
 
-    def app_writes():
-        """The PATCHes after the two forward ones: (tag, APP_VERSION) values written by a restore."""
-        extra = tr.Stub.patches[2:]
+    def app_writes(skip=2):
+        """The PATCHes after the forward ones: (tag, APP_VERSION) values written by a restore."""
+        extra = tr.Stub.patches[skip:]
         tag = [b["docker_registry_image_tag"] for b in extra if "docker_registry_image_tag" in b]
         ver = [b["data"][0]["value"] for b in extra if "data" in b]
         return tag, ver
@@ -405,12 +405,21 @@ def rows(port):
         r["rc"] == 1 and len(tr.Stub.patches) == 2 and last(r) == "stage=deploying" and "restored" not in r["out"], json.dumps(tr.Stub.patches) + r["out"])
     r = deploy(port, releases=pend, script=fdep, extra=["--previous", VER])
     add("restore: --previous equal to this version restores nothing", r["rc"] == 1 and len(tr.Stub.patches) == 2, json.dumps(tr.Stub.patches))
-    r = deploy(port, releases=pend, script={"patch_code": 422, "fail_body": b'{"message":"nope"}'}, extra=["--previous", OLDV])
-    add("restore: failed before the tag PATCH (APP_VERSION refused) writes nothing and reads nothing",
-        r["rc"] == 1 and last(r) == "stage=queued" and len(tr.Stub.patches) == 1 and [m for m, _ in r["reqs"]] == ["PATCH"], json.dumps(r["reqs"]) + r["out"])
+    r = deploy(port, releases=pend, script={"fail_patch_at": 0, "fail_body": b'{"message":"nope"}', "app_tag_initial": OLDV},
+               extra=["--previous", OLDV])
+    add("restore: a refused APP_VERSION upsert with the tag still previous puts APP_VERSION back (the refusal may have applied), no tag write",
+        r["rc"] == 1 and last(r) == "stage=queued" and app_writes(1) == ([], [OLDV]) and "restored APP_VERSION to " + OLDV in r["out"],
+        json.dumps(tr.Stub.patches) + r["out"])
+    r = deploy(port, releases=pend, script={"fail_patch_at": 0, "fail_body": b'{"message":"nope"}', "app_tag": "v9.9.9"}, extra=["--previous", OLDV])
+    add("restore: a refused APP_VERSION upsert with the tag on a third version writes nothing",
+        r["rc"] == 1 and last(r) == "stage=queued" and len(tr.Stub.patches) == 1 and "not touching it" in r["out"], json.dumps(tr.Stub.patches) + r["out"])
     r = deploy(port, releases=pend, script={"fail_patch_at": 1, "fail_body": b'{"message":"nope"}', "app_tag_initial": OLDV},
                extra=["--previous", OLDV])
-    add("restore: a refused tag PATCH leaves the old tag alone (the re-read shows it is not this version)",
+    add("restore: a refused tag PATCH (tag still previous) puts APP_VERSION back and sends no tag PATCH back",
+        r["rc"] == 1 and last(r) == "stage=image" and app_writes() == ([], [OLDV]) and len(tr.Stub.patches) == 3
+        and "restored APP_VERSION to " + OLDV in r["out"] and "restored the app's tag" not in r["out"], json.dumps(tr.Stub.patches) + r["out"])
+    r = deploy(port, releases=pend, script={"fail_patch_at": 1, "fail_body": b'{"message":"nope"}', "app_tag": "v9.9.9"}, extra=["--previous", OLDV])
+    add("restore: a refused tag PATCH with the tag on a third version writes nothing more",
         r["rc"] == 1 and last(r) == "stage=image" and len(tr.Stub.patches) == 2, json.dumps(tr.Stub.patches) + r["out"])
     r = deploy(port, releases=pend, script=dict(fdep, app_tag_seq=[VER, "v9.9.9"]), extra=["--previous", OLDV])
     add("restore: the tag moved to someone else's version meanwhile: nothing is written",
