@@ -275,19 +275,20 @@ def rows(port):
     add("append: the tag PATCH carries the version and the APP_VERSION upsert names it",
         tr.Stub.patches[1] == {"docker_registry_image_tag": VER} and tr.Stub.patches[0]["data"][0]["value"] == VER, json.dumps(tr.Stub.patches))
     add("append: queued and deployment_uuid reach GITHUB_OUTPUT", "queued=true" in r["output"] and "deployment_uuid=dep-1" in r["output"], r["output"])
-    RETRY = {"HEALTH_TIMEOUT": "1"}
+    # 3 s, not 1: the deadline is whole seconds, so a 1 s window can close before the first re-read under load.
+    RETRY = {"HEALTH_TIMEOUT": "3", "HEALTH_INTERVAL": "0.5"}
     for st in ("exited", "running:unhealthy", "starting", "running (unhealthy)"):
         r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": st}}, env=RETRY)
         add("old-version-after-finish: finished but status %r: exit 1, last line stage=health, ❌ … (health), after re-reads" % st,
             r["rc"] == 1 and r["stdout"].rstrip("\n").split("\n")[-1] == "stage=health"
             and re.fullmatch("❌ test deploy failed " + ts + r" \(health\)", lines(r)[0]) and "⏳" not in body(r)
-            and tr.Stub.app_gets > 1 and "re-reading in 0s" in r["out"], r["out"] + body(r))
+            and tr.Stub.app_gets > 1 and "re-reading in 0.5s" in r["out"], r["out"] + body(r))
     # Coolify's status lags a container swap: the first reads can still say unhealthy
     dep_fin = [(200, "finished")]
     r = deploy(port, releases=pend, script={"deployments": dep_fin, "app_statuses": ["running:unhealthy", "running:unhealthy", "running:healthy"]}, env=RETRY)
     add("health retry: unhealthy twice then healthy: exit 0, ✅, outcome=ok, only the 2 forward PATCHes, retry lines, 3 app reads",
         r["rc"] == 0 and re.fullmatch("✅ test " + ts, lines(r)[0]) and "outcome=ok" in r["output"].splitlines()
-        and len(tr.Stub.patches) == 2 and tr.Stub.app_gets == 3 and r["out"].count("app status 'running:unhealthy', re-reading in 0s") == 2
+        and len(tr.Stub.patches) == 2 and tr.Stub.app_gets == 3 and r["out"].count("app status 'running:unhealthy', re-reading in 0.5s") == 2
         and "stage=" not in r["out"], r["out"] + body(r))
     r = deploy(port, releases=pend, script={"deployments": dep_fin, "app_codes": [500, 200], "app_override": {"status": "running:healthy"}},
                extra=["--previous", "v1.2.2"], env=RETRY)
@@ -429,7 +430,7 @@ def rows(port):
         r["rc"] == 1 and app_writes() == ([OLDV], [OLDV]) and no_deploy_after(r) and last(r) == "stage=deploying"
         and "restored the app's tag to " + OLDV in r["out"] and "(deploying)" in lines(r)[0], json.dumps(tr.Stub.patches) + r["out"])
     r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "exited"}}, extra=["--previous", OLDV],
-               env={"HEALTH_TIMEOUT": "1"})
+               env={"HEALTH_TIMEOUT": "3", "HEALTH_INTERVAL": "0.5"})
     add("restore: failed at health restores too (after re-reads)",
         r["rc"] == 1 and app_writes() == ([OLDV], [OLDV]) and last(r) == "stage=health" and "re-reading" in r["out"], r["out"])
     r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "running:unhealthy"}},
