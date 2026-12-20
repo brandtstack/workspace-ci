@@ -375,6 +375,20 @@ class AppShape(unittest.TestCase):
             self.assertEqual(len(go), 1)
             self.assertEqual(go[0]["with"]["cache"], hosted)
 
+    def test_go_jobs_size_go_to_the_jobs_cpus_before_setup_go(self):
+        # Go inside a container runner can see every host CPU while the job may use a few; the step caps it.
+        for job, go_if in (("verify", "steps.contract.outputs.go != ''"), ("integration", "needs.verify.outputs.go != ''")):
+            ss = steps(job)
+            names = [s.get("name", "") for s in ss]
+            i = names.index("Size Go to the job's CPUs")
+            st = ss[i]
+            self.assertEqual(st["if"], go_if)
+            self.assertNotIn("${{", st["run"])
+            self.assertEqual(st["env"]["GO_MAX_PROCS"], "4")
+            self.assertIn('>> "$GITHUB_ENV"', st["run"])
+            setup = [k for k, s in enumerate(ss) if s.get("uses", "").startswith("actions/setup-go@") and s.get("if") == go_if]
+            self.assertTrue(setup and i < min(setup), f"{job}: the sizing step must run before setup-go")
+
     def test_integration_dials_127(self):
         env = JOBS["integration"]["env"]["DATABASE_URL"]
         self.assertIn("@127.0.0.1:5432/", env)
