@@ -125,12 +125,34 @@ jobs:
           APP_PATH: ${{ inputs.path }}
         run: bash "$RUNNER_TEMP/ws-ci/contract/read.sh" "${APP_PATH}/.github/build.yml"
 
+      # A self-hosted runner that keeps its tool cache between jobs keeps the npm and Go caches there too:
+      # restoring them from GitHub's cache service cost 60-110 s a job on a slow line, against ~6 s for
+      # `npm ci` itself. GitHub-hosted runs are unchanged (setup-node / setup-go cache as before).
+      # Trust: as for the tool cache (see govulncheck below), a job can write what a later job of the same
+      # runner volume reads. npm checks cached packages against the lockfile; Go's caches are not re-checked.
+      - name: Use the runner's own dependency caches
+        if: runner.environment == 'self-hosted'
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          root="${RUNNER_TOOL_CACHE:-}"
+          if [ -z "$root" ] || ! mkdir -p "$root/.deps/npm" "$root/.deps/gomod" "$root/.deps/gobuild"; then
+            echo "::warning::no writable runner tool cache: dependencies download uncached in this job"
+            exit 0
+          fi
+          {
+            echo "NPM_CONFIG_CACHE=$root/.deps/npm"
+            echo "GOMODCACHE=$root/.deps/gomod"
+            echo "GOCACHE=$root/.deps/gobuild"
+          } >> "$GITHUB_ENV"
+
       # --- node toolchain: next, spa, custom with `node` ---
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.contract.outputs.node != ''
         with:
           node-version: ${{ steps.contract.outputs.node }}
-          cache: npm
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+          package-manager-cache: ${{ runner.environment == 'github-hosted' }}
           cache-dependency-path: ${{ inputs.path }}/package-lock.json
       - name: npm ci
         if: steps.contract.outputs.node != ''
@@ -154,6 +176,7 @@ jobs:
           # The Acer's toolcache holds an older patch than the golang:<go-version>-alpine images
           # build with (go1.27.1 vs 1.27.3, 2026-11-09); test on the patch that ships.
           check-latest: true
+          cache: ${{ runner.environment == 'github-hosted' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.contract.outputs.go != ''
         with:
@@ -287,11 +310,33 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # A self-hosted runner that keeps its tool cache between jobs keeps the npm and Go caches there too:
+      # restoring them from GitHub's cache service cost 60-110 s a job on a slow line, against ~6 s for
+      # `npm ci` itself. GitHub-hosted runs are unchanged (setup-node / setup-go cache as before).
+      # Trust: as for the tool cache (see govulncheck below), a job can write what a later job of the same
+      # runner volume reads. npm checks cached packages against the lockfile; Go's caches are not re-checked.
+      - name: Use the runner's own dependency caches
+        if: runner.environment == 'self-hosted'
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          root="${RUNNER_TOOL_CACHE:-}"
+          if [ -z "$root" ] || ! mkdir -p "$root/.deps/npm" "$root/.deps/gomod" "$root/.deps/gobuild"; then
+            echo "::warning::no writable runner tool cache: dependencies download uncached in this job"
+            exit 0
+          fi
+          {
+            echo "NPM_CONFIG_CACHE=$root/.deps/npm"
+            echo "GOMODCACHE=$root/.deps/gomod"
+            echo "GOCACHE=$root/.deps/gobuild"
+          } >> "$GITHUB_ENV"
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.verify.outputs.node != ''
         with:
           node-version: ${{ needs.verify.outputs.node }}
-          cache: npm
+          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+          package-manager-cache: ${{ runner.environment == 'github-hosted' }}
           cache-dependency-path: ${{ inputs.path }}/package-lock.json
       - name: npm ci
         if: needs.verify.outputs.node != ''
@@ -312,6 +357,7 @@ jobs:
           # The Acer's toolcache holds an older patch than the golang:<go-version>-alpine images
           # build with (go1.27.1 vs 1.27.3, 2026-11-09); test on the patch that ships.
           check-latest: true
+          cache: ${{ runner.environment == 'github-hosted' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.verify.outputs.go != ''
         with:

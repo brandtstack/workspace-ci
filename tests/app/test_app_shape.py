@@ -349,6 +349,32 @@ class AppShape(unittest.TestCase):
                 if "uses" in s:
                     self.assertRegex(s["uses"], PIN)
 
+    def test_self_hosted_runs_use_the_runners_own_dependency_caches(self):
+        # GitHub's cache service cost 60-110 s a job on the self-hosted runner's line; hosted runs keep it.
+        hosted = "${{ runner.environment == 'github-hosted' }}"
+        for job, node_if, go_if in (("verify", "steps.contract.outputs.node != ''", "steps.contract.outputs.go != ''"),
+                                    ("integration", "needs.verify.outputs.node != ''", "needs.verify.outputs.go != ''")):
+            ss = steps(job)
+            names = [s.get("name", "") for s in ss]
+            i = names.index("Use the runner's own dependency caches")
+            local = ss[i]
+            self.assertEqual(local["if"], "runner.environment == 'self-hosted'")
+            self.assertNotIn("${{", local["run"])
+            for var, sub in (("NPM_CONFIG_CACHE", "npm"), ("GOMODCACHE", "gomod"), ("GOCACHE", "gobuild")):
+                self.assertIn(f'echo "{var}=$root/.deps/{sub}"', local["run"])
+            self.assertIn('>> "$GITHUB_ENV"', local["run"])
+            setups = [k for k, s in enumerate(ss) if s.get("uses", "").startswith(("actions/setup-node@", "actions/setup-go@"))]
+            self.assertTrue(setups and i < min(setups), f"{job}: the cache step must run before every setup action")
+            node = [s for s in ss if s.get("uses", "").startswith("actions/setup-node@") and s.get("if") == node_if]
+            self.assertEqual(len(node), 1)
+            self.assertEqual(node[0]["with"]["cache"], "${{ runner.environment == 'github-hosted' && 'npm' || '' }}")
+            self.assertEqual(node[0]["with"]["package-manager-cache"], hosted)
+            # verify has a second setup-go (id vulngo, for govulncheck) that never caches.
+            go = [s for s in ss if s.get("uses", "").startswith("actions/setup-go@") and s.get("if") == go_if
+                  and s.get("id") != "vulngo"]
+            self.assertEqual(len(go), 1)
+            self.assertEqual(go[0]["with"]["cache"], hosted)
+
     def test_integration_dials_127(self):
         env = JOBS["integration"]["env"]["DATABASE_URL"]
         self.assertIn("@127.0.0.1:5432/", env)
