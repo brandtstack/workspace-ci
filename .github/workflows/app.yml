@@ -169,6 +169,31 @@ jobs:
         run: npm run verify
 
       # --- go toolchain: go, custom with `go` ---
+      # Go sizes its parallelism (GOMAXPROCS, and so `go test -p`) from the CPUs it sees. Inside a container runner
+      # it can see every CPU of the host while the job may use only a few, so `go test` starts far more test
+      # binaries than the job can run and spends the run throttled (measured on a self-hosted runner: 8 seen, 2
+      # allowed, 87 % of scheduler periods throttled; the same suite ran 360 s as it was and 217 s at the job's own
+      # count). This reads the job's own CPU limit and caps the result at GO_MAX_PROCS, which also bounds the
+      # memory of the test binaries running at once. An explicit GOMAXPROCS from the caller wins.
+      - name: Size Go to the job's CPUs
+        if: steps.contract.outputs.go != ''
+        working-directory: ${{ github.workspace }}
+        env:
+          GO_MAX_PROCS: '4'
+        run: |
+          set -uo pipefail
+          if [ -n "${GOMAXPROCS:-}" ]; then echo "GOMAXPROCS already set: ${GOMAXPROCS}"; exit 0; fi
+          cpus=$(nproc 2>/dev/null || echo 1)
+          read -r quota period 2>/dev/null < "${CPU_MAX_FILE:-/sys/fs/cgroup/cpu.max}" || quota=max
+          if [ "${quota:-max}" != max ] && [ "${period:-0}" -gt 0 ] 2>/dev/null; then
+            limit=$(( (quota + period - 1) / period ))
+            [ "$limit" -lt "$cpus" ] && cpus=$limit
+          fi
+          [ "$cpus" -gt "$GO_MAX_PROCS" ] && cpus=$GO_MAX_PROCS
+          [ "$cpus" -lt 1 ] && cpus=1
+          echo "GOMAXPROCS=$cpus" >> "$GITHUB_ENV"
+          echo "GOMAXPROCS=$cpus (nproc $(nproc 2>/dev/null), cpu.max $(cat "${CPU_MAX_FILE:-/sys/fs/cgroup/cpu.max}" 2>/dev/null || echo none))"
+
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: steps.contract.outputs.go != ''
         with:
@@ -349,6 +374,31 @@ jobs:
       - name: npm run verify:integration
         if: needs.verify.outputs.node != ''
         run: npm run verify:integration
+
+      # Go sizes its parallelism (GOMAXPROCS, and so `go test -p`) from the CPUs it sees. Inside a container runner
+      # it can see every CPU of the host while the job may use only a few, so `go test` starts far more test
+      # binaries than the job can run and spends the run throttled (measured on a self-hosted runner: 8 seen, 2
+      # allowed, 87 % of scheduler periods throttled; the same suite ran 360 s as it was and 217 s at the job's own
+      # count). This reads the job's own CPU limit and caps the result at GO_MAX_PROCS, which also bounds the
+      # memory of the test binaries running at once. An explicit GOMAXPROCS from the caller wins.
+      - name: Size Go to the job's CPUs
+        if: needs.verify.outputs.go != ''
+        working-directory: ${{ github.workspace }}
+        env:
+          GO_MAX_PROCS: '4'
+        run: |
+          set -uo pipefail
+          if [ -n "${GOMAXPROCS:-}" ]; then echo "GOMAXPROCS already set: ${GOMAXPROCS}"; exit 0; fi
+          cpus=$(nproc 2>/dev/null || echo 1)
+          read -r quota period 2>/dev/null < "${CPU_MAX_FILE:-/sys/fs/cgroup/cpu.max}" || quota=max
+          if [ "${quota:-max}" != max ] && [ "${period:-0}" -gt 0 ] 2>/dev/null; then
+            limit=$(( (quota + period - 1) / period ))
+            [ "$limit" -lt "$cpus" ] && cpus=$limit
+          fi
+          [ "$cpus" -gt "$GO_MAX_PROCS" ] && cpus=$GO_MAX_PROCS
+          [ "$cpus" -lt 1 ] && cpus=1
+          echo "GOMAXPROCS=$cpus" >> "$GITHUB_ENV"
+          echo "GOMAXPROCS=$cpus (nproc $(nproc 2>/dev/null), cpu.max $(cat "${CPU_MAX_FILE:-/sys/fs/cgroup/cpu.max}" 2>/dev/null || echo none))"
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: needs.verify.outputs.go != ''

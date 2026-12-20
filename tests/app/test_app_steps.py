@@ -352,5 +352,55 @@ class WaitHealthy(unittest.TestCase):
         self.assertEqual((p.returncode, polls), (0, 3), p.stdout)
 
 
+with open(WORKFLOW) as f:
+    _WF = yaml.safe_load(f)["jobs"]
+SIZE_GO = {j: next(s for s in _WF[j]["steps"] if s.get("name") == "Size Go to the job's CPUs") for j in ("verify", "integration")}
+
+
+class SizeGo(unittest.TestCase):
+    """"Size Go to the job's CPUs": GOMAXPROCS = min(nproc, ceil(cpu.max quota / period), GO_MAX_PROCS), at least 1;
+    a caller's own GOMAXPROCS is left alone. nproc is faked; cpu.max comes from CPU_MAX_FILE."""
+
+    def size(self, nproc, cpu_max, cap="4", job="integration", extra=None):
+        self.assertEqual(SIZE_GO["verify"]["run"], SIZE_GO["integration"]["run"])
+        d = tempfile.mkdtemp()
+        try:
+            bin_ = os.path.join(d, "bin")
+            os.makedirs(bin_)
+            with open(os.path.join(bin_, "nproc"), "w") as f:
+                f.write(f"#!/bin/sh\necho {nproc}\n")
+            os.chmod(os.path.join(bin_, "nproc"), 0o755)
+            cm = os.path.join(d, "cpu.max")
+            if cpu_max is not None:
+                with open(cm, "w") as f:
+                    f.write(cpu_max + "\n")
+            ge = os.path.join(d, "github_env")
+            open(ge, "w").close()
+            e = {"PATH": bin_ + os.pathsep + os.environ["PATH"], "HOME": d, "GITHUB_ENV": ge,
+                 "CPU_MAX_FILE": cm, "GO_MAX_PROCS": cap}
+            e.update(extra or {})
+            p = subprocess.run(["bash", "-eo", "pipefail", "-c", SIZE_GO[job]["run"]], capture_output=True, text=True, env=e)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            with open(ge) as f:
+                return f.read().strip()
+        finally:
+            shutil.rmtree(d)
+
+    def test_the_jobs_quota_the_cap_and_nproc_each_bound_it(self):
+        for nproc, cpu_max, cap, want in (
+                (8, "200000 100000", "4", "GOMAXPROCS=2"),   # the job's quota is lowest
+                (8, "600000 100000", "4", "GOMAXPROCS=4"),   # the cap is lowest
+                (8, "150000 100000", "4", "GOMAXPROCS=2"),   # a part CPU rounds up
+                (2, "600000 100000", "4", "GOMAXPROCS=2"),   # nproc is lowest
+                (8, "max 100000", "4", "GOMAXPROCS=4"),      # no quota
+                (8, None, "4", "GOMAXPROCS=4"),              # no cgroup v2 file
+                (8, "max 100000", "6", "GOMAXPROCS=6")):
+            with self.subTest(nproc=nproc, cpu_max=cpu_max, cap=cap):
+                self.assertEqual(self.size(nproc, cpu_max, cap), want)
+
+    def test_a_callers_gomaxprocs_wins(self):
+        self.assertEqual(self.size(8, "200000 100000", extra={"GOMAXPROCS": "7"}), "")
+
+
 if __name__ == "__main__":
     unittest.main()
