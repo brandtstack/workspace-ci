@@ -3,18 +3,23 @@
 #
 # Deploys one Coolify app at one version and waits for the outcome, and records it on the Release (scripts/record.sh).
 # Used by promote.yml; release.yml keeps its own inline steps. Credentials and endpoints come from the environment, never argv: BEARER, CFID, CFSEC, GH_TOKEN,
-# COOLIFY_API (default the public Access-gated endpoint; tests point it at a stub), POLL_INTERVAL (10), POLL_TIMEOUT (600).
+# COOLIFY_API (default the public Access-gated endpoint; tests point it at a stub), POLL_INTERVAL (10), POLL_TIMEOUT (600),
+# HEALTH_INTERVAL (3) and HEALTH_TIMEOUT (30): how often and for how long the app record is re-read after the deployment finished.
 #
 # Order is load-bearing:
 #   1. PATCH /applications/UUID/envs/bulk   APP_VERSION upsert          } stage queued
 #   2. PATCH /applications/UUID             docker_registry_image_tag   } stage image   (so /deploy sees the tag:
 #   3. POST  /deploy?uuid=UUID                                          } stage queued   /deploy rejects docker_tag
 #   4. GET   /deployments/DEP, polled       until terminal               stage deploying  without pull_request_id)
-#   5. GET   /applications/UUID             tag and status                       stages health, version
+#   5. GET   /applications/UUID             tag and status, re-read until conclusive or HEALTH_TIMEOUT
+#                                                                                stages health, version
 # The base URL is the public, Cloudflare-Access-gated endpoint: a GitHub-hosted runner cannot reach Coolify's loopback.
 #
 # Exit 0 only when Coolify's deployment is "finished" AND the app's tag is the version AND the app's
-# status starts with "running" and does not contain "unhealthy". Everything goes through the Coolify API: the app
+# status starts with "running" and does not contain "unhealthy". Coolify's status lags a container swap by a few
+# seconds after the deployment is "finished", so a read that is not yet conclusive (an unhealthy or unreadable status,
+# or no tag) is repeated every HEALTH_INTERVAL until HEALTH_TIMEOUT has passed since the first read; the last read
+# decides. A moved or malformed tag is conclusive at once. Everything goes through the Coolify API: the app
 # itself is never contacted. A tag that is no longer the version means a newer merge took over: superseded, exit 0.
 # On failure: exit 1 and "stage=<queued|image|deploying|health|version>" is the LAST line of stdout.
 #
@@ -82,6 +87,8 @@ fi
 API="${COOLIFY_API:-https://coolify.brandtstack.com/api/v1}"
 POLL_INTERVAL="${POLL_INTERVAL:-10}"
 POLL_TIMEOUT="${POLL_TIMEOUT:-600}"
+HEALTH_INTERVAL="${HEALTH_INTERVAL:-3}"
+HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-30}"
 T="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/deploy-env.XXXXXX")"
 R="$T/coolify.json"
 trap 'rm -rf "$T"' EXIT
@@ -283,19 +290,38 @@ tag_state=none
 shown=""
 health=bad
 appstatus=""
-if [ "$(call 15 GET "${API}/applications/${uuid}")" = "200" ]; then
-  # A 200 must be one JSON object whose tag is absent or a non-empty string; anything else is malformed.
-  tag_state=$(jq -rs --arg v "$VER" 'if length != 1 or (.[0] | type) != "object" then "malformed"
-    else .[0].docker_registry_image_tag as $t
-      | if $t == null then "none"
-        elif ($t | type) != "string" or $t == "" then "malformed"
-        elif $t == $v then "same" else "moved" end end' "$R" 2>/dev/null || echo malformed)
-  shown=$(jq -rs "$JQ_SAFE$JQ_DOC"'doc | (.docker_registry_image_tag // empty) | safe' "$R" 2>/dev/null || true)
-  health=$(jq -rs 'if length == 1 and (.[0] | type) == "object"
-    then (.[0].status as $s | if ($s | type) == "string" and ($s | startswith("running")) and (($s | contains("unhealthy")) | not) then "ok" else "bad" end)
-    else "bad" end' "$R" 2>/dev/null || echo bad)
-  appstatus=$(jq -rs "$JQ_SAFE$JQ_DOC"'doc | (.status // "none") | safe' "$R" 2>/dev/null || echo unknown)
-fi
+read_app() {
+  tag_state=none; shown=""; health=bad; appstatus=""
+  if [ "$(call 15 GET "${API}/applications/${uuid}")" = "200" ]; then
+    # A 200 must be one JSON object whose tag is absent or a non-empty string; anything else is malformed.
+    tag_state=$(jq -rs --arg v "$VER" 'if length != 1 or (.[0] | type) != "object" then "malformed"
+      else .[0].docker_registry_image_tag as $t
+        | if $t == null then "none"
+          elif ($t | type) != "string" or $t == "" then "malformed"
+          elif $t == $v then "same" else "moved" end end' "$R" 2>/dev/null || echo malformed)
+    shown=$(jq -rs "$JQ_SAFE$JQ_DOC"'doc | (.docker_registry_image_tag // empty) | safe' "$R" 2>/dev/null || true)
+    health=$(jq -rs 'if length == 1 and (.[0] | type) == "object"
+      then (.[0].status as $s | if ($s | type) == "string" and ($s | startswith("running")) and (($s | contains("unhealthy")) | not) then "ok" else "bad" end)
+      else "bad" end' "$R" 2>/dev/null || echo bad)
+    appstatus=$(jq -rs "$JQ_SAFE$JQ_DOC"'doc | (.status // "none") | safe' "$R" 2>/dev/null || echo unknown)
+  fi
+}
+# After a finished deployment Coolify's status can lag the container swap by a few seconds (it may still say
+# unhealthy), so a read that is not conclusive is repeated until HEALTH_TIMEOUT has passed since the first one.
+# Conclusive: a moved or malformed tag, or the tag is this version and the status is healthy. When the deployment
+# did not finish, the one read only serves the superseded check.
+health_deadline=$(( $(date +%s) + HEALTH_TIMEOUT ))
+while :; do
+  read_app
+  [ "$status" = "finished" ] || break
+  case "$tag_state" in moved|malformed) break ;; esac
+  { [ "$tag_state" = same ] && [ "$health" = ok ]; } && break
+  [ "$(date +%s)" -lt "$health_deadline" ] || break
+  echo "app status '${appstatus:-unreadable}', re-reading in ${HEALTH_INTERVAL}s"
+  sleep "$HEALTH_INTERVAL" & sleeper=$!
+  wait "$sleeper" || true
+  sleeper=""
+done
 # Only same, or a failed read or absent tag after a finished deploy, may reach the live branch below.
 # A deploy that already failed keeps its failure state whatever the app record looks like.
 case "$tag_state" in

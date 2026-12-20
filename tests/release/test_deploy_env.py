@@ -37,8 +37,9 @@ class Rec(tr.Stub):
 
 
 def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=None, extra_state=None, cancel_after_polls=None,
-        cancel_in_outcome=None):
+        cancel_in_outcome=None, cancel_after_app_gets=None):
     tr.Stub.script, tr.Stub.polls, tr.Stub.app, tr.Stub.patches = dict(script or {}), 0, {}, []
+    tr.Stub.app_gets = 0
     Rec.reqs = []
     base = tempfile.mkdtemp()
     try:
@@ -67,11 +68,12 @@ def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=N
              "FAKE_GH_STATE": state, "RUNNER_TEMP": rt, "GITHUB_OUTPUT": out_file,
              "GH_TOKEN": FX["GH_TOKEN"], "BEARER": FX["BEARER"], "CFID": FX["CFID"], "CFSEC": FX["CFSEC"],
              "COOLIFY_API": "http://127.0.0.1:%d/api/v1" % port, "POLL_INTERVAL": "0", "POLL_TIMEOUT": "5",
+             "HEALTH_INTERVAL": "0", "HEALTH_TIMEOUT": "0",   # no re-reads unless a row sets HEALTH_TIMEOUT
              "RECORD_RETRY_SLEEP": "0"}
         e.update(env or {})
         e = {k: v for k, v in e.items() if v is not None}
         cmd = ["bash", "--noprofile", "--norc", "-eo", "pipefail", script_path, *argv]
-        if cancel_after_polls is None and not cancel_in_outcome:
+        if cancel_after_polls is None and cancel_after_app_gets is None and not cancel_in_outcome:
             r = subprocess.run(cmd, env=e, capture_output=True, text=True, cwd=base, timeout=60)
         else:
             # What a GitHub cancel does: SIGINT, then SIGTERM, once the script is waiting between polls.
@@ -84,6 +86,10 @@ def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=N
                 while not os.path.exists(marker) and time.time() - t0 < 30 and pr.poll() is None:
                     time.sleep(0.02)
                 time.sleep(0.1)
+            elif cancel_after_app_gets is not None:
+                while tr.Stub.app_gets < cancel_after_app_gets and time.time() - t0 < 30 and pr.poll() is None:
+                    time.sleep(0.05)
+                time.sleep(0.3)
             else:
                 while tr.Stub.polls < cancel_after_polls and time.time() - t0 < 30 and pr.poll() is None:
                     time.sleep(0.05)
@@ -269,11 +275,35 @@ def rows(port):
     add("append: the tag PATCH carries the version and the APP_VERSION upsert names it",
         tr.Stub.patches[1] == {"docker_registry_image_tag": VER} and tr.Stub.patches[0]["data"][0]["value"] == VER, json.dumps(tr.Stub.patches))
     add("append: queued and deployment_uuid reach GITHUB_OUTPUT", "queued=true" in r["output"] and "deployment_uuid=dep-1" in r["output"], r["output"])
+    RETRY = {"HEALTH_TIMEOUT": "1"}
     for st in ("exited", "running:unhealthy", "starting", "running (unhealthy)"):
-        r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": st}})
-        add("old-version-after-finish: finished but status %r: exit 1, last line stage=health, ❌ … (health)" % st,
+        r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": st}}, env=RETRY)
+        add("old-version-after-finish: finished but status %r: exit 1, last line stage=health, ❌ … (health), after re-reads" % st,
             r["rc"] == 1 and r["stdout"].rstrip("\n").split("\n")[-1] == "stage=health"
-            and re.fullmatch("❌ test deploy failed " + ts + r" \(health\)", lines(r)[0]) and "⏳" not in body(r), r["out"] + body(r))
+            and re.fullmatch("❌ test deploy failed " + ts + r" \(health\)", lines(r)[0]) and "⏳" not in body(r)
+            and tr.Stub.app_gets > 1 and "re-reading in 0s" in r["out"], r["out"] + body(r))
+    # Coolify's status lags a container swap: the first reads can still say unhealthy
+    dep_fin = [(200, "finished")]
+    r = deploy(port, releases=pend, script={"deployments": dep_fin, "app_statuses": ["running:unhealthy", "running:unhealthy", "running:healthy"]}, env=RETRY)
+    add("health retry: unhealthy twice then healthy: exit 0, ✅, outcome=ok, only the 2 forward PATCHes, retry lines, 3 app reads",
+        r["rc"] == 0 and re.fullmatch("✅ test " + ts, lines(r)[0]) and "outcome=ok" in r["output"].splitlines()
+        and len(tr.Stub.patches) == 2 and tr.Stub.app_gets == 3 and r["out"].count("app status 'running:unhealthy', re-reading in 0s") == 2
+        and "stage=" not in r["out"], r["out"] + body(r))
+    r = deploy(port, releases=pend, script={"deployments": dep_fin, "app_codes": [500, 200], "app_override": {"status": "running:healthy"}},
+               extra=["--previous", "v1.2.2"], env=RETRY)
+    add("health retry: a non-200 app read then healthy: exit 0, no restore writes, the retry line says unreadable",
+        r["rc"] == 0 and tr.Stub.app_gets == 2 and len(tr.Stub.patches) == 2 and "app status 'unreadable', re-reading" in r["out"], r["out"])
+    r = deploy(port, releases=pend, script={"deployments": dep_fin, "app_statuses": ["running:unhealthy", "running:healthy"],
+                                            "app_tag_seq": [VER, "v9.9.9"]}, extra=["--previous", "v1.2.2"], env=RETRY)
+    add("health retry: the tag moves on while unhealthy: superseded, exit 0, no restore",
+        r["rc"] == 0 and lines(r)[0] == "⏸ test superseded by v9.9.9" and len(tr.Stub.patches) == 2 and "outcome=superseded" in r["output"].splitlines(),
+        r["out"] + body(r))
+    r = deploy(port, releases=pend, script={"deployments": dep_fin, "app_raw": b"[1]"}, env=RETRY)
+    add("health retry: a malformed record fails version at once, one app read",
+        r["rc"] == 1 and tr.Stub.app_gets == 1 and r["stdout"].rstrip("\n").endswith("stage=version") and "re-reading" not in r["out"], r["out"])
+    r = deploy(port, releases=pend, script={"deployments": [(200, "failed")], "app_override": {"status": "running:unhealthy"}}, env=RETRY)
+    add("health retry: a deployment that did not finish gets one app read, no retry",
+        r["rc"] == 1 and tr.Stub.app_gets == 1 and "re-reading" not in r["out"] and r["stdout"].rstrip("\n").endswith("stage=deploying"), r["out"])
     r = deploy(port, releases=pend, script={"deployments": [(200, "finished")]})
     add("append: a finished deploy whose app record has no status is not healthy",
         r["rc"] == 1 and r["stdout"].rstrip("\n").endswith("stage=health"), r["out"])
@@ -398,8 +428,16 @@ def rows(port):
     add("restore: failed at deploying with --previous writes the tag and APP_VERSION back, no extra deploy POST, stage= still last",
         r["rc"] == 1 and app_writes() == ([OLDV], [OLDV]) and no_deploy_after(r) and last(r) == "stage=deploying"
         and "restored the app's tag to " + OLDV in r["out"] and "(deploying)" in lines(r)[0], json.dumps(tr.Stub.patches) + r["out"])
-    r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "exited"}}, extra=["--previous", OLDV])
-    add("restore: failed at health restores too", r["rc"] == 1 and app_writes() == ([OLDV], [OLDV]) and last(r) == "stage=health", r["out"])
+    r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "exited"}}, extra=["--previous", OLDV],
+               env={"HEALTH_TIMEOUT": "1"})
+    add("restore: failed at health restores too (after re-reads)",
+        r["rc"] == 1 and app_writes() == ([OLDV], [OLDV]) and last(r) == "stage=health" and "re-reading" in r["out"], r["out"])
+    r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "running:unhealthy"}},
+               extra=["--previous", OLDV], cancel_after_app_gets=1, env={"HEALTH_INTERVAL": "30", "HEALTH_TIMEOUT": "600"})
+    add("restore: a cancel while waiting in the health retry exits 1 at once, stage=health last, cancelled line, restore runs",
+        r["rc"] == 1 and last(r) == "stage=health" and "(health)" not in lines(r)[0] and "cancelled" in lines(r)[0]
+        and app_writes() == ([OLDV], [OLDV]) and "cancelled while in stage health" in r["out"] and "re-reading in 30s" in r["out"],
+        str(r["rc"]) + r["out"] + body(r))
     r = deploy(port, releases=pend, script=fdep)
     add("restore: no --previous, nothing is written back and no extra read",
         r["rc"] == 1 and len(tr.Stub.patches) == 2 and last(r) == "stage=deploying" and "restored" not in r["out"], json.dumps(tr.Stub.patches) + r["out"])

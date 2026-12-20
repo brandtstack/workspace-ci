@@ -36,9 +36,12 @@ exec %s "$@"
 
 class Stub(http.server.BaseHTTPRequestHandler):
     """script: {"deployments": [(code, status), ...] served in order (last one repeats),
-                "app_tag": str, "deploy": dict}"""
+                "app_tag": str, "deploy": dict,
+                "app_statuses": [str, ...] the app's status per application read (last one repeats),
+                "app_codes": [int, ...] the HTTP code per application read (last repeats; 200 when absent)}"""
     script = {}
     polls = 0
+    app_gets = 0    # application reads so far
     app = {}        # what the stub "stores" from settings PATCHes, served back on GET
     patches = []    # every PATCH body received, decoded
 
@@ -74,6 +77,12 @@ class Stub(http.server.BaseHTTPRequestHandler):
             return self.reply(code, {"status": status, "deployment_uuid": "dep-1",
                                      "application": {"envs": [{"key": "X", "value": FX["PLANTED"]}]}})
         if self.path.startswith("/api/v1/applications/"):
+            n = Stub.app_gets
+            Stub.app_gets += 1
+            override = dict(s.get("app_override", {}))
+            if "app_statuses" in s:
+                override["status"] = s["app_statuses"][min(n, len(s["app_statuses"]) - 1)]
+            code = s["app_codes"][min(n, len(s["app_codes"]) - 1)] if "app_codes" in s else s.get("app_code", 200)
             if "app_raw" in s:
                 return self.raw(200, s["app_raw"])
             # "app_tag" pins the tag; otherwise it is the one a PATCH stored, else "app_tag_initial", else VER
@@ -81,8 +90,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
             if "app_tag_seq" in s:
                 # served in order, the last one repeats (a second reader sees what a third party changed meanwhile)
                 tag = s["app_tag_seq"].pop(0) if len(s["app_tag_seq"]) > 1 else s["app_tag_seq"][0]
-            return self.reply(s.get("app_code", 200), dict(Stub.app, docker_registry_image_tag=tag,
-                                                           planted=FX["PLANTED"], **s.get("app_override", {})))
+            return self.reply(code, dict(Stub.app, docker_registry_image_tag=tag,
+                                         planted=FX["PLANTED"], **override))
         if self.path.startswith("/api/v1/deploy"):
             if "deploy_code" in s:
                 return self.raw(s["deploy_code"], s["fail_body"])
