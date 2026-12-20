@@ -20,6 +20,28 @@ def envnames: ["test","prod"];
 def okdays: "\\A(mon|tue|wed|thu|fri|sat|sun)(-(mon|tue|wed|thu|fri|sat|sun))?\\z";
 def oktime: "\\A([01][0-9]|2[0-3]):[0-5][0-9]\\z";
 def oktimeto: "\\A(([01][0-9]|2[0-3]):[0-5][0-9]|24:00)\\z";
+# One deploy window map; $p is its path in error lines (a list entry is named window[1]).
+def wincheck($p):
+  . as $w
+  | ($w | keys_unsorted[] | select(. as $k | ["days","from","to","tz"] | index($k) | not)
+      | "\($p).\(.): unknown key"),
+    (if ($w | has("days") | not) then "\($p).days: required"
+     elif ($w.days | isstr | not) or ($w.days | test(okdays) | not)
+       then "\($p).days: must be a lower-case day or range like sat or mon-fri"
+     else empty end),
+    (("from","to") as $k
+      | if ($w | has($k) | not) then "\($p).\($k): required"
+        elif ($w[$k] | isstr | not) or ($w[$k] | test(if $k == "to" then oktimeto else oktime end) | not)
+          then "\($p).\($k): must be a 24-hour time like 08:00 (quote it)"
+        else empty end),
+    # HH:MM compares as a string; an overnight window (from later than to) would match nothing
+    (if ($w.from | isstr) and ($w.to | isstr) and ($w.from | test(oktime)) and ($w.to | test(oktimeto))
+        and ($w.from >= $w.to)
+     then "\($p): from must be earlier than to (split an overnight window in two)"
+     else empty end),
+    (if ($w | has("tz") | not) then "\($p).tz: required"
+     elif ($w.tz | nonempty | not) then "\($p).tz: must be a non-empty string"
+     else empty end);
 def bools: ["prisma","dotenvx","integration","private-registry","migrate","skip-image-checks","allow-root-image"];
 
 . as $c
@@ -109,29 +131,12 @@ def bools: ["prisma","dotenvx","integration","private-registry","migrate","skip-
                   else empty end),
                  (if ($e.value | has("window")) then
                     (if $e.key != "prod" then "\($p).window: only allowed on prod"
-                     elif ($e.value.window | type) != "object" then "\($p).window: must be a map of days, from, to and tz"
-                     else
-                       ($e.value.window as $w
-                        | ($w | keys_unsorted[] | select(. as $k | ["days","from","to","tz"] | index($k) | not)
-                            | "\($p).window.\(.): unknown key"),
-                          (if ($w | has("days") | not) then "\($p).window.days: required"
-                           elif ($w.days | isstr | not) or ($w.days | test(okdays) | not)
-                             then "\($p).window.days: must be a lower-case day or range like sat or mon-fri"
-                           else empty end),
-                          (("from","to") as $k
-                            | if ($w | has($k) | not) then "\($p).window.\($k): required"
-                              elif ($w[$k] | isstr | not) or ($w[$k] | test(if $k == "to" then oktimeto else oktime end) | not)
-                                then "\($p).window.\($k): must be a 24-hour time like 08:00 (quote it)"
-                              else empty end),
-                          # HH:MM compares as a string; an overnight window (from later than to) would match nothing
-                          (if ($w.from | isstr) and ($w.to | isstr) and ($w.from | test(oktime)) and ($w.to | test(oktimeto))
-                              and ($w.from >= $w.to)
-                           then "\($p).window: from must be earlier than to (split an overnight window in two)"
-                           else empty end),
-                          (if ($w | has("tz") | not) then "\($p).window.tz: required"
-                           elif ($w.tz | nonempty | not) then "\($p).window.tz: must be a non-empty string"
-                           else empty end))
-                     end)
+                     elif ($e.value.window | type) == "object" then ($e.value.window | wincheck("\($p).window"))
+                     elif ($e.value.window | type) == "array" and ($e.value.window | length) > 0 then
+                       ($e.value.window | to_entries[] | . as $we
+                        | if ($we.value | type) != "object" then "\($p).window[\($we.key)]: must be a map of days, from, to and tz"
+                          else ($we.value | wincheck("\($p).window[\($we.key)]")) end)
+                     else "\($p).window: must be a map of days, from, to and tz, or a list of them" end)
                   else empty end)
                end))
           end)
@@ -221,7 +226,7 @@ def bools: ["prisma","dotenvx","integration","private-registry","migrate","skip-
           environments: (if has("environments") then
               [envnames[] as $n | select($c.environments | has($n)) | $c.environments[$n] as $e
                | {name: $n, "coolify-app": $e["coolify-app"], deploy: $e.deploy}
-                 + (if $e.window then {window: {days: $e.window.days, from: $e.window.from, to: $e.window.to, tz: $e.window.tz}} else {} end)]
+                 + (if $e.window then {window: ([$e.window | if type == "array" then .[] else . end | {days: .days, from: .from, to: .to, tz: .tz}])} else {} end)]
               | tojson
             else "" end)
         }}

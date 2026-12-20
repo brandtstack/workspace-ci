@@ -1,0 +1,9 @@
+# expect: environments.prod.window[1]: must be a map of days, from, to and tz
+family: spa
+environments:
+  prod:
+    coolify-app: envprod0uuid0bbbb
+    deploy: manual
+    window:
+      - { days: mon-fri, from: "10:00", to: "20:00", tz: Europe/Oslo }
+      - sat

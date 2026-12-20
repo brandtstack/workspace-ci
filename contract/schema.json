@@ -75,7 +75,13 @@
       "properties": {
         "coolify-app": { "type": "string", "pattern": "^[a-z0-9]{8,64}$", "description": "One Coolify application uuid, same shape as the top-level coolify-app." },
         "deploy": { "enum": ["auto", "manual"] },
-        "window": { "$ref": "#/$defs/window" }
+        "window": {
+          "oneOf": [
+            { "$ref": "#/$defs/window" },
+            { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/window" } }
+          ],
+          "description": "prod only. One window map, or a non-empty list of them. An on-demand deploy is refused, unless forced, when ANY range matches. Emitted in the environments output always as a list."
+        }
       }
     },
     "window": {
@@ -88,7 +94,7 @@
         "to": { "type": "string", "pattern": "^(([01][0-9]|2[0-3]):[0-5][0-9]|24:00)$", "description": "Later than from; 24:00 is the end of the day. A window cannot run past midnight: split it in two." },
         "tz": { "type": "string", "minLength": 1, "description": "A time zone name; not checked against a time zone database." }
       },
-      "description": "prod only. A time range in which an on-demand deploy is refused unless forced."
+      "description": "One time range (prod only, alone or in a list) in which an on-demand deploy is refused unless forced."
     }
   },
   "allOf": [

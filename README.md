@@ -347,14 +347,29 @@ and the tag pushed, so a refused or mismatched sync leaves nothing minted and a 
 `coolify-app` (one uuid) and a `deploy` of `auto` or `manual`; it is exclusive with `coolify-app`. An `auto`
 environment is deployed by the release on merge; a `manual` environment is deployed only on demand. `prod` may
 also carry a `window` (`days` like `sat` or `mon-fri`, `from` and `to` as quoted 24-hour `HH:MM` with `from` earlier than `to`, and `tz`), a
-time range in which an on-demand deploy is refused unless forced. The reader emits the map as the
-`environments` output: one line of JSON, `test` before `prod`, empty when the key is absent.
+time range in which an on-demand deploy is refused unless forced. `window` may also be a list of such ranges (see
+below). The reader emits the map as the `environments` output: one line of JSON, `test` before `prod`, empty when the
+key is absent; a `window` always comes out as a list of ranges, a single map as a list of one.
 
 ```yaml
 environments:
   test: { coolify-app: <uuid>, deploy: auto }
   prod: { coolify-app: <uuid>, deploy: manual, window: { days: mon-fri, from: "08:00", to: "16:00", tz: Europe/Oslo } }
 ```
+
+A `window` can also be a list, one range per entry, each with the same rules and its own `tz`:
+
+```yaml
+environments:
+  prod:
+    coolify-app: <uuid>
+    deploy: manual
+    window:
+      - { days: mon-fri, from: "10:00", to: "20:00", tz: Europe/Oslo }
+      - { days: sat, from: "10:00", to: "18:00", tz: Europe/Oslo }
+```
+
+A list must not be empty and every entry must be a map; an error names the entry, like `environments.prod.window[1].to`.
 
 ### Environments: `promote.yml`
 
@@ -453,7 +468,8 @@ and the older Release becomes Latest again.
 The `window` on `prod` is a time range in which an on-demand `prod` deploy is refused, with `inside deploy window` in
 the error, unless `force` is set. `days` is a day or an inclusive range such as `mon-fri`, and a range may wrap
 (`fri-mon`); `from` is inclusive and `to` is exclusive, in the window's `tz`. The window never applies to `auto`, which
-is what a merge does. A `tz` the runner does not know counts as inside, so only `force` gets past it. A window that
+is what a merge does. With a list of ranges, any range that matches blocks the deploy, and the message lists every
+range (`mon-fri 10:00-20:00, sat 10:00-18:00`). A `tz` the runner does not know counts as inside, so only `force` gets past it. A window that
 runs past midnight is refused by the contract (`from` must be earlier than `to`): split it in two. `to` may be `24:00`,
 the end of the day.
 

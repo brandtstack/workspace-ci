@@ -70,15 +70,20 @@ EXPECTED = {
         family="spa", dockerfile=dockerfile("spa"), node="24",
         environments='[{"name":"test","coolify-app":"envtest0uuid0aaaa","deploy":"auto"},'
                      '{"name":"prod","coolify-app":"envprod0uuid0bbbb","deploy":"manual",'
-                     '"window":{"days":"mon-fri","from":"08:00","to":"16:30","tz":"Europe/Oslo"}}]'),
+                     '"window":[{"days":"mon-fri","from":"08:00","to":"16:30","tz":"Europe/Oslo"}]}]'),
     "ok-environments-prod-only": base(
         family="spa", dockerfile=dockerfile("spa"), node="24",
         environments='[{"name":"prod","coolify-app":"envprod0uuid0bbbb","deploy":"manual",'
-                     '"window":{"days":"sat","from":"00:00","to":"23:59","tz":"UTC"}}]'),
+                     '"window":[{"days":"sat","from":"00:00","to":"23:59","tz":"UTC"}]}]'),
     "ok-environments-window-to-24": base(
         family="spa", dockerfile=dockerfile("spa"), node="24",
         environments='[{"name":"prod","coolify-app":"envprod0uuid0bbbb","deploy":"manual",'
-                     '"window":{"days":"mon-fri","from":"08:00","to":"24:00","tz":"UTC"}}]'),
+                     '"window":[{"days":"mon-fri","from":"08:00","to":"24:00","tz":"UTC"}]}]'),
+    "ok-environments-window-list": base(
+        family="spa", dockerfile=dockerfile("spa"), node="24",
+        environments='[{"name":"prod","coolify-app":"envprod0uuid0bbbb","deploy":"manual",'
+                     '"window":[{"days":"mon-fri","from":"10:00","to":"20:00","tz":"Europe/Oslo"},'
+                     '{"days":"sat","from":"10:00","to":"18:00","tz":"Europe/Oslo"}]}]'),
 }
 
 
@@ -227,6 +232,17 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn("\n", raw)
         self.assertEqual([e["name"] for e in json.loads(raw)], ["test", "prod"])
         self.assertNotIn("window", json.loads(raw)[0])
+        # a single map comes out as a list of one range
+        self.assertEqual(json.loads(raw)[1]["window"], [{"days": "mon-fri", "from": "08:00", "to": "16:30", "tz": "Europe/Oslo"}])
+
+    def test_environments_window_list_is_kept_in_order_with_only_the_four_keys(self):
+        import json
+        p, written = run(os.path.join(CASES, "ok-environments-window-list.yml"), self.cache, github_output=False)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        got = json.loads(parse_output(p.stdout)["environments"])[0]["window"]
+        self.assertEqual([(w["days"], w["from"], w["to"], w["tz"]) for w in got],
+                         [("mon-fri", "10:00", "20:00", "Europe/Oslo"), ("sat", "10:00", "18:00", "Europe/Oslo")])
+        self.assertTrue(all(sorted(w) == ["days", "from", "to", "tz"] for w in got))
 
     def test_environments_fixtures(self):
         fx = os.path.join(ROOT, "fixtures")
