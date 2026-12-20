@@ -82,6 +82,29 @@ class AppShape(unittest.TestCase):
         self.assertIn("needs.verify.outputs.integration", j["if"])
         self.assertEqual(j["needs"], "verify")
 
+    def test_integration_postgres_runs_without_disk_syncing(self):
+        # The service database lives for one job; waiting for the disk on every TRUNCATE was most of a suite.
+        ss = steps("integration")
+        idx = [i for i, s in enumerate(ss) if s.get("name") == "Turn off disk syncing in the throwaway Postgres"]
+        self.assertEqual(len(idx), 1)
+        step = ss[idx[0]]
+        self.assertEqual(step["env"], {"PG": "${{ job.services.postgres.id }}"})
+        for setting in ("fsync", "synchronous_commit", "full_page_writes"):
+            self.assertIn("ALTER SYSTEM SET %s = off" % setting, step["run"])
+        self.assertIn("pg_reload_conf()", step["run"])
+        # Read back, and speed only: a miss warns, it never fails the job.
+        self.assertIn("SHOW fsync", step["run"])
+        self.assertIn("::warning::", step["run"])
+        self.assertNotIn("set -e", step["run"])
+        self.assertNotRegex(step["run"], r"exit [1-9]")
+        # Before either suite starts.
+        for name in ("npm run verify:integration", "make verify-integration"):
+            suite = [i for i, s in enumerate(ss) if s.get("name") == name]
+            self.assertEqual(len(suite), 1, name)
+            self.assertLess(idx[0], suite[0], name)
+        # The database it changes is the job's own service, never one a caller passes in.
+        self.assertEqual(set(JOBS["integration"]["services"]), {"postgres"})
+
     def test_image_gating(self):
         j = JOBS["image"]
         self.assertEqual(j["needs"], "verify")
