@@ -195,6 +195,33 @@ def rows(port):
             r.returncode == 0 and "::error::" in r.stdout + r.stderr and "time zone" in r.stdout + r.stderr, "rc=%d %s %s" % (r.returncode, r.stdout, r.stderr))
     r = subprocess.run(["bash", WINDOW, "not json", "1"], capture_output=True, text=True)
     add("in-window: a window that cannot be read fails closed", r.returncode == 0 and "::error::" in r.stdout + r.stderr, "rc=%d %s" % (r.returncode, r.stderr))
+    # a list of ranges: inside when ANY range matches; fails closed when any range cannot be evaluated
+    SATW = {"days": "sat", "from": "10:00", "to": "18:00", "tz": "Europe/Oslo"}
+    lcases = [
+        ("a list: inside the first range", [WIN, SATW], ep(*MON, 10, 0), 0),
+        ("a list: inside the second range", [WIN, SATW], ep(*SAT, 11, 0), 0),
+        ("a list: outside both ranges (Saturday 19:00)", [WIN, SATW], ep(*SAT, 19, 0), 1),
+        ("a list: outside both ranges (Monday 07:00)", [WIN, SATW], ep(*MON, 7, 0), 1),
+        ("a list of one behaves like the map", [WIN], ep(*MON, 16, 30), 1),
+        ("a list: each range keeps its own zone", [dict(WIN, tz="UTC"), dict(SATW, tz="Europe/Oslo")], ep(*SAT, 17, 59), 0),
+        ("a list: ranges with different zones, outside both", [dict(WIN, tz="UTC"), dict(SATW, tz="Europe/Oslo")], ep(*SAT, 18, 0), 1),
+    ]
+    for label, w, now, want in lcases:
+        r = inw(w, now)
+        add("in-window: %s (exit %d)" % (label, want), r.returncode == want, "rc=%d %s" % (r.returncode, r.stderr))
+    bad_lists = [
+        ("an empty list", [], ep(*MON, 10, 0)),
+        ("an entry that is not a map", [WIN, "sat"], ep(*MON, 10, 0)),
+        ("an unknown zone in the second range, even when the first is outside", [WIN, dict(SATW, tz="Mars/Base")], ep(*SAT, 19, 0)),
+        ("a missing field in the second range, even when the first is outside", [WIN, {"days": "sat", "from": "10:00", "tz": "UTC"}], ep(*SAT, 19, 0)),
+        ("a bad time in the first range, even when the second is outside", [dict(WIN, **{"from": "25:00"}), SATW], ep(*SAT, 19, 0)),
+        ("a bare string", "mon-fri", ep(*MON, 10, 0)),
+        ("a number", 7, ep(*MON, 10, 0)),
+    ]
+    for label, w, now in bad_lists:
+        r = inw(w, now)
+        add("in-window: %s fails closed (inside, exit 0) with an error" % label,
+            r.returncode == 0 and "::error::" in r.stdout + r.stderr, "rc=%d %s %s" % (r.returncode, r.stdout, r.stderr))
     r = inw({k: v for k, v in WIN.items() if k != "to"}, ep(*MON, 10, 0))
     add("in-window: a window with a missing field fails closed", r.returncode == 0 and "::error::" in r.stdout + r.stderr, "rc=%d %s" % (r.returncode, r.stderr))
 
@@ -248,6 +275,26 @@ def rows(port):
         r["rc"] == 1 and "time zone" in r["out"] and "inside deploy window" in r["out"] and r["reqs"] == [], r["out"])
     r = plan(port, ENVIRONMENTS=envs(window=dict(WIN, tz="Mars/Base")), DEPLOY_WINDOW_NOW=str(outside), FORCE="true")
     add("window: an unknown tz can still be forced", r["rc"] == 0, r["out"])
+    lwin = [WIN, {"days": "sat", "from": "10:00", "to": "18:00", "tz": "Europe/Oslo"}]
+    lenvs = envs(window=lwin)
+    r = plan(port, ENVIRONMENTS=lenvs, DEPLOY_WINDOW_NOW=str(ep(*SAT, 11, 0)))
+    add("window list: inside the second range -> fails with 'inside deploy window' naming every range",
+        r["rc"] == 1 and "inside deploy window (mon-fri 08:00-16:30, sat 10:00-18:00)" in r["out"] and r["reqs"] == [], r["out"])
+    r = plan(port, ENVIRONMENTS=lenvs, DEPLOY_WINDOW_NOW=str(ep(*SAT, 11, 0)), FORCE="true")
+    add("window list: inside with force=true -> a notice with the same phrase, and the plan goes on",
+        r["rc"] == 0 and "::notice::inside deploy window (mon-fri 08:00-16:30, sat 10:00-18:00)" in r["out"] and '"name":"prod"' in r["outputs"]["matrix"], r["out"])
+    r = plan(port, ENVIRONMENTS=lenvs, DEPLOY_WINDOW_NOW=str(ep(*SAT, 19, 0)))
+    add("window list: outside every range -> proceeds, no notice", r["rc"] == 0 and "inside deploy window" not in r["out"], r["out"])
+    r = plan(port, ENVIRONMENTS=envs(window=[WIN, dict(lwin[1], tz="UTC")]), DEPLOY_WINDOW_NOW=str(ep(*MON, 10, 0)))
+    add("window list: ranges in different zones each name their zone",
+        r["rc"] == 1 and "inside deploy window (mon-fri 08:00-16:30 Europe/Oslo, sat 10:00-18:00 UTC)" in r["out"], r["out"])
+    r = plan(port, ENVIRONMENTS=envs(window=[WIN, dict(lwin[1], tz="Mars/Base\n::warning::injected")]), DEPLOY_WINDOW_NOW=str(ep(*SAT, 19, 0)))
+    add("window list: a line break in a zone never reaches the log as a workflow command",
+        r["rc"] == 1 and "inside deploy window" in r["out"]
+        and not any(l.startswith("::warning::injected") for l in r["out"].splitlines()), r["out"])
+    r = plan(port, ENVIRONMENTS=envs(window=[WIN, dict(lwin[1], tz="Mars/Base")]), DEPLOY_WINDOW_NOW=str(ep(*SAT, 19, 0)))
+    add("window list: one range that cannot be evaluated fails closed even when the other is outside",
+        r["rc"] == 1 and "time zone" in r["out"] and "inside deploy window" in r["out"], r["out"])
     r = plan(port, ENVIRONMENTS=wenvs, DEPLOY_WINDOW_NOW=str(ep(*MON, 16, 30)))
     add("window: the to boundary through the plan is exclusive", r["rc"] == 0, r["out"])
     r = plan(port, ENVIRONMENTS=wenvs, DEPLOY_WINDOW_NOW=str(ep(*MON, 8, 0)))

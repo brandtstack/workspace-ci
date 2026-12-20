@@ -1,0 +1,9 @@
+# expect: ok
+family: spa
+environments:
+  prod:
+    coolify-app: envprod0uuid0bbbb
+    deploy: manual
+    window:
+      - { days: mon-fri, from: "10:00", to: "20:00", tz: Europe/Oslo }
+      - { days: sat, from: "10:00", to: "18:00", tz: Europe/Oslo }

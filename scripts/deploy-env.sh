@@ -26,9 +26,14 @@
 #
 # A failed or cancelled deploy puts the app's configured tag and APP_VERSION back to --previous: the old container
 # keeps serving, and a status tool, a restart or a hand redeploy must not see (or pull) the version that failed. It
-# is done only when the tag was changed by this run, --previous is a version other than this one, and the app's tag
-# is still this version when re-read (if it moved, someone else owns it). Best effort: a refused write is a
-# ::warning:: and changes nothing else; it never starts a deployment. A superseded deploy restores nothing.
+# is considered only when this run may have written the APP_VERSION upsert or the image tag PATCH (each flag is set
+# just BEFORE its call: a lost response may still have applied) and --previous is a version other than this one.
+# The app is then re-read and its tag classified: this version = this run's tag write took, so the tag and
+# APP_VERSION are both put back; --previous = the tag write never took (refused, or never sent), so only APP_VERSION
+# is put back; anything else, or unreadable = someone else owns the app, nothing is touched. Runs for one app and
+# environment are serialised by promote.yml's concurrency group (cancel-in-progress false), so a newer run writing
+# APP_VERSION at the same moment is not a case handled here. Best effort: a refused write is a ::warning:: and
+# changes nothing else; it never starts a deployment. A superseded deploy restores nothing.
 #
 # A cancelled run (GitHub sends SIGINT, then SIGTERM, to the step's process group): once the pending line is written
 # and no outcome is recorded yet, a trap records "failed <env> <version> cancelled" (best effort; the Deployment ends
@@ -89,7 +94,8 @@ outcome_kind=""           # ok, failed or superseded: set BEFORE that outcome li
 outcome_stage=""          # the stage= line of a failed outcome
 out_written=false         # the `outcome` output has been written
 tag_touched=false         # set just before this run changes the app's image tag
-restore_own=""            # yes or no once the tag has been re-read for the restore
+ver_touched=false         # set just before this run upserts APP_VERSION
+restore_own=""            # mine, unmoved or no once the tag has been re-read for the restore
 tag_write=""              # "", done or failed: the restore's image tag write
 ver_write=""              # "", done or failed: the restore's APP_VERSION write
 sleeper=""
@@ -109,20 +115,26 @@ tag_body() { jq -nc --arg v "$1" '{docker_registry_image_tag: $v}'; }
 
 # Puts the app's tag and APP_VERSION back to --previous after a failed or cancelled deploy (see the header). It may run
 # a second time when a cancel lands in the middle of it: each step that is done is not repeated.
-restore_tag() {
-  [ "$tag_touched" = true ] && [ -n "$previous" ] && [ "$previous" != "$VER" ] || return 0
+restore() {
+  { [ "$tag_touched" = true ] || [ "$ver_touched" = true ]; } && [ -n "$previous" ] && [ "$previous" != "$VER" ] || return 0
   local code own
   if [ -z "$restore_own" ]; then
     code=$(call 15 GET "${API}/applications/${uuid}")
     own=no
     if [ "$code" = 200 ]; then
-      own=$(jq -rs --arg v "$VER" 'if length == 1 and (.[0] | type) == "object" and .[0].docker_registry_image_tag == $v then "yes" else "no" end' "$R" 2>/dev/null || echo no)
+      own=$(jq -rs --arg v "$VER" --arg p "$previous" 'if length == 1 and (.[0] | type) == "object"
+        then (.[0].docker_registry_image_tag as $t | if $t == $v then "mine" elif $t == $p then "unmoved" else "no" end)
+        else "no" end' "$R" 2>/dev/null || echo no)
     fi
     restore_own="$own"
-    [ "$own" = yes ] || echo "the app's tag is not ${VER} any more, or could not be read (HTTP ${code}); not touching it"
+    case "$own" in
+      mine) ;;
+      unmoved) echo "the app's tag is still ${previous}; putting only APP_VERSION back" ;;
+      *) echo "the app's tag is neither ${VER} nor ${previous}, or could not be read (HTTP ${code}); not touching it" ;;
+    esac
   fi
-  [ "$restore_own" = yes ] || return 0
-  if [ -z "$tag_write" ]; then
+  case "$restore_own" in mine|unmoved) ;; *) return 0 ;; esac
+  if [ "$restore_own" = mine ] && [ -z "$tag_write" ]; then
     code=$(call 30 PATCH "${API}/applications/${uuid}" "$(tag_body "$previous")")
     if [ "$code" = 200 ]; then tag_write=done; else tag_write=failed; echo "::warning::could not put the app's image tag back to ${previous} (HTTP ${code})"; fi
   fi
@@ -130,7 +142,10 @@ restore_tag() {
     code=$(call 30 PATCH "${API}/applications/${uuid}/envs/bulk" "$(version_body "$previous")")
     if [ "$code" = 200 ] || [ "$code" = 201 ]; then ver_write=done; else ver_write=failed; echo "::warning::could not put APP_VERSION back to ${previous} (HTTP ${code})"; fi
   fi
-  if [ "$tag_write" = done ] && [ "$ver_write" = done ]; then echo "restored the app's tag to ${previous}"; fi
+  if [ "$ver_write" = done ]; then
+    if [ "$restore_own" = mine ] && [ "$tag_write" = done ]; then echo "restored the app's tag to ${previous}"
+    elif [ "$restore_own" = unmoved ]; then echo "restored APP_VERSION to ${previous}"; fi
+  fi
 }
 
 # The one way out once an outcome is decided; also what a cancel falls into while the outcome line is being written.
@@ -143,13 +158,13 @@ settle() {
       fi
       exit 0 ;;
     *)
-      restore_tag
+      restore
       echo "stage=${outcome_stage}"
       exit 1 ;;
   esac
 }
 
-fail() {   # fail STAGE: record, restore the tag, print the stage LAST, exit 1
+fail() {   # fail STAGE: record, restore, print the stage LAST, exit 1
   outcome_kind=failed; outcome_stage="$1"
   rec failed "$1"
   settle
@@ -190,6 +205,7 @@ cur_stage=queued
 # when the key does not exist yet, so the very first release of each app would fail. /envs/bulk upserts, verified
 # non-destructive (it contains no delete/whereNotIn), so it cannot disturb DATABASE_URL or the ACCESS_* vars.
 # The success status is 201, not 200.
+ver_touched=true   # before the call: a response lost on the way may still have applied (the restore re-reads the tag)
 code=$(call 30 PATCH "${API}/applications/${uuid}/envs/bulk" "$(version_body "$VER")")
 echo "APP_VERSION upsert -> ${code}"
 if [ "$code" != "200" ] && [ "$code" != "201" ]; then
