@@ -335,6 +335,35 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The service database lives for this job only, so nothing ever reads it after a crash. With disk
+      # syncing on, every TRUNCATE and every commit waits for the disk: a suite that empties its tables
+      # between tests spent most of its time there (one package measured 354 s with syncing, 104 s without).
+      # A service container takes no command arguments, hence ALTER SYSTEM and a reload. Speed only: if it
+      # does not take, the tests still run, so a miss is a warning and never a red job.
+      - name: Turn off disk syncing in the throwaway Postgres
+        working-directory: ${{ github.workspace }}
+        env:
+          PG: ${{ job.services.postgres.id }}
+        run: |
+          set -uo pipefail
+          if ! docker exec "$PG" psql -U postgres -d test -v ON_ERROR_STOP=1 -q \
+              -c "ALTER SYSTEM SET fsync = off" \
+              -c "ALTER SYSTEM SET synchronous_commit = off" \
+              -c "ALTER SYSTEM SET full_page_writes = off" \
+              -c "SELECT pg_reload_conf()" >/dev/null; then
+            echo "::warning::could not turn off disk syncing in the service Postgres: integration tests run slower"
+            exit 0
+          fi
+          # Read it back: the reload is asynchronous, and a silent miss would only show as a slow job.
+          for _ in 1 2 3 4 5; do
+            if [ "$(docker exec "$PG" psql -U postgres -d test -Atc 'SHOW fsync')" = off ]; then
+              echo "service Postgres: fsync off"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::warning::the service Postgres still has fsync on: integration tests run slower"
+
       # A self-hosted runner that keeps its tool cache between jobs keeps the npm and Go caches there too:
       # restoring them from GitHub's cache service cost 60-110 s a job on a slow line, against ~6 s for
       # `npm ci` itself. GitHub-hosted runs are unchanged (setup-node / setup-go cache as before).

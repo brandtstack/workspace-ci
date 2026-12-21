@@ -638,7 +638,11 @@ So the repo page's **Latest** badge is the version Coolify confirmed. A tag-only
 Each repo defines what it can run, so the workflow and Dockerfile stay identical everywhere:
 
 - `verify` — everything runnable with no external services (lint / typecheck / test, whichever exist)
-- `verify:integration` — optional; only where tests need a real service
+- `verify:integration` — optional; only where tests need a real service. `ci / integration` gives it a
+  throwaway Postgres in `DATABASE_URL` that lives for the job and runs with `fsync`, `synchronous_commit` and
+  `full_page_writes` off: nothing reads it after a crash, and waiting for the disk on every `TRUNCATE` and
+  commit was most of the time in a suite that empties tables between tests. Never copy those settings to a
+  database that holds data.
 
 The shared Dockerfiles do not run `npm run verify` (see
 [`dockerfiles/README.md`](dockerfiles/README.md)). `ci / verify` runs it and gates the commit;
