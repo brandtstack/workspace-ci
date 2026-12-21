@@ -601,7 +601,13 @@ jobs:
           # The docker driver refuses rewrite-timestamp together with unpack ("conflicts with unpack"), so the image
           # goes into the store unpacked=false; `docker run` (smoke) unpacks it on first use. Probed on the Acer
           # (ci-runner:0.1.2, Sysbox, 2026-11-21): two cold builds gave the same 16 digests, and the push kept them.
-          outputs: type=docker,rewrite-timestamp=true,unpack=false
+          # zstd for the layers this build writes (base-image layers keep their own compression): the export and
+          # the timestamp rewrite each compress every written layer, and gzip was most of both. Measured on a
+          # self-hosted runner, one Node app, three runs each: export 13-15 s to 3 s, rewrite 16-18 s to 4 s, image
+          # 185 to 160 MiB. The first build after this change uploads its written layers once more (new digests);
+          # from the second on, an unchanged build pushes nothing. A host that pulls the image needs Docker Engine
+          # >= 23 (containerd >= 1.5); pulls were checked on Engine 29.
+          outputs: type=docker,rewrite-timestamp=true,unpack=false,compression=zstd
           tags: ci-image:local
           # The second label marks an image whose boot checks were skipped: release.yml refuses to deploy it to Coolify.
           labels: |
