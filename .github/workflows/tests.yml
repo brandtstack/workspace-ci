@@ -64,7 +64,7 @@ jobs:
         with:
           node-version: 24.24.0
       - name: Renovate config
-        run: npx --yes --package renovate@44.126.0 -- renovate-config-validator --strict default.json renovate.json
+        run: npx --yes --package renovate@44.264.1 -- renovate-config-validator --strict default.json renovate.json
       # Negative fixture. A `uses:` job has no steps and no continue-on-error, so a failing app.yml call
       # cannot be asserted from here; the reader is asserted directly. app.yml's shape test pins that the
       # contract step is verify's first real step and that image/integration `needs: verify`.
