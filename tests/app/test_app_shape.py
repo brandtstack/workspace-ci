@@ -168,7 +168,7 @@ class AppShape(unittest.TestCase):
         self.assertIn("runtime-plain", w["target"])
         # Reproducible layers: a fixed epoch (never the commit time) and no unpack (the docker driver refuses
         # rewrite-timestamp with unpack). `load` would set a second, unpacked output.
-        self.assertEqual(w["outputs"], "type=docker,rewrite-timestamp=true,unpack=false")
+        self.assertEqual(w["outputs"], "type=docker,rewrite-timestamp=true,unpack=false,compression=zstd")
         self.assertNotIn("load", w)
         self.assertEqual(w["tags"], "ci-image:local")
         self.assertEqual(b[0]["env"]["SOURCE_DATE_EPOCH"], "1767225600")
