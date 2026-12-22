@@ -172,8 +172,7 @@ only `custom`. Fixtures: `fixtures/custom-node` (a wrapper ENTRYPOINT, `smoke-ar
 is still built and published as `:sha-<head>`, and a root image still fails. The port 80 check, the boot, the `/healthz`
 probes and the HEALTHCHECK gate do not run, so a green `ci / image` proves only that the image builds and is non-root. It
 is refused with `coolify-app` and with any smoke key. The image is labelled `workspace-ci.image-checks-skipped=true`, and
-`release.yml` refuses to deploy a labelled image to Coolify. Such a repo releases tag-only (`contract: false`, no
-`coolify-app-uuid`).
+`release.yml` refuses to deploy a labelled image to Coolify. Such a repo releases tag-only (`contract: false`).
 
 `allow-root-image: true` requires `skip-image-checks: true` and lets a root image pass, with a warning in the log. Each
 repo opts in from its own `build.yml`, so review a change to either key like a change to the workflow. Fixture for both:

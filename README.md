@@ -73,14 +73,13 @@ credentials: `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`,
 `ANTHROPIC_SERVICE_ACCOUNT_ID`, and `ANTHROPIC_WORKSPACE_ID` (sent only when set). See
 *Automatic PR review*.
 
-### `release.yml` (4 inputs, 3 secrets, 1 output)
+### `release.yml` (3 inputs, 3 secrets, 1 output)
 
 | Input | Type | Default | What it does |
 | --- | --- | --- | --- |
 | `publish-image` | boolean | `true` | `false` mints the git tag only, with no registry work. `app.yml` always publishes `:sha-<head>`, so its callers leave this on |
-| `coolify-app-uuid` | string | `''` | Coolify application uuid. Empty means no deploy is attempted (see *Deploying to Coolify*). Only acts when `publish-image` is also `true` |
 | `runner` | string | `'"ubuntu-latest"'` | JSON for `runs-on` |
-| `contract` | boolean | `false` | Contract mode (callers of `app.yml`): the Coolify app comes from the caller's `.github/build.yml` (`coolify-app`), and before deploying the release writes the app's port and health check from the contract's family. `coolify-app-uuid` must then be empty |
+| `contract` | boolean | `false` | Contract mode (callers of `app.yml`): the Coolify app comes from the caller's `.github/build.yml` (`coolify-app`), and before deploying the release writes the app's port and health check from the contract's family (see *Deploying to Coolify*; a deploy also needs `publish-image`). Without it the workflow only mints the tag and the Release |
 
 Secrets (all optional, but needed **together** to deploy): `COOLIFY_TOKEN`, `CF_ACCESS_CLIENT_ID`,
 `CF_ACCESS_CLIENT_SECRET`.
@@ -336,7 +335,7 @@ and the tag pushed, so a refused or mismatched sync leaves nothing minted and a 
     permissions: { contents: write, packages: write, pull-requests: read }
     with:
       runner: '["self-hosted","priv-ci"]'
-      contract: true          # no coolify-app-uuid: build.yml names the app
+      contract: true          # build.yml names the app
     secrets:
       COOLIFY_TOKEN:           ${{ secrets.COOLIFY_TOKEN }}
       CF_ACCESS_CLIENT_ID:     ${{ secrets.CF_ACCESS_CLIENT_ID }}
@@ -373,7 +372,7 @@ A list must not be empty and every entry must be a map; an error names the entry
 
 ### Environments: `promote.yml`
 
-With `environments`, `release.yml` (still `contract: true`, no `coolify-app-uuid`) only mints the version, promotes the
+With `environments`, `release.yml` (still `contract: true`) only mints the version, promotes the
 image, pushes the tag and creates the Release. It deploys nothing, and it asks for no new permission. The Release is
 created without a state line and is **not** Latest: the Latest Release is the version running in production, and only
 a successful `prod` deploy sets it. It returns the minted version as its `version` output, empty when it minted nothing.
@@ -498,7 +497,7 @@ checks. It is refused together with `coolify-app` or any smoke key. The image ca
 `workspace-ci.image-checks-skipped=true`, and `release.yml` refuses to deploy a labelled image to Coolify, before it
 changes anything (an image whose labels cannot be read also stops the release). That refusal lives in `release.yml`, so
 a repo adopting the key must move its `app.yml` and `release.yml` pins together. Such a repo releases tag-only:
-`contract: false` and no `coolify-app-uuid` (a contract-mode release needs a `coolify-app`). `allow-root-image: true`
+`contract: false` (a contract-mode release needs a `coolify-app`). `allow-root-image: true`
 (requires `skip-image-checks`) lets a root image pass, with a warning in the log. The run summary records both. Each
 repo opts in from its own `build.yml`, so review a change to either key like a change to the workflow, for example with
 a CODEOWNERS entry on `.github/build.yml`.
@@ -554,25 +553,17 @@ token.
 
 ### Deploying to Coolify from `release.yml`
 
-Pass `coolify-app-uuid` and the three Coolify secrets to have a merge deploy the image that CI
-already built and smoke-tested, instead of letting Coolify rebuild from source:
+In contract mode, a `build.yml` with a `coolify-app` (one Coolify app, no `environments`) plus the three Coolify
+secrets make a merge deploy the image that CI already built and smoke-tested, instead of letting Coolify rebuild
+from source. The caller is the `release` job shown under contract mode above. Without a contract the workflow only
+mints the tag and the Release.
 
-```yaml
-  release:
-    if: github.event_name == 'push'
-    needs: ci
-    uses: brandtstack/workspace-ci/.github/workflows/release.yml@<sha>
-    permissions: { contents: write, packages: write, pull-requests: read }
-    with:
-      coolify-app-uuid: <application uuid>
-    secrets:
-      COOLIFY_TOKEN:           ${{ secrets.COOLIFY_TOKEN }}
-      CF_ACCESS_CLIENT_ID:     ${{ secrets.CF_ACCESS_CLIENT_ID }}
-      CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-```
-
-**Omit `coolify-app-uuid` and the workflow behaves exactly as before** — tag only, no deploy. That
-guard is what allows apps to migrate one at a time.
+The order is: sync the app's port and health check (`scripts/sync-coolify.sh`), promote the image, push the tag, then
+deploy with `scripts/deploy-env.sh` as the single environment `prod`, the same script `promote.yml` runs. It sets
+`APP_VERSION` and the image tag, calls `/deploy`, and waits up to 10 minutes for the deployment to finish. The deploy
+is good only when the deployment is `finished` **and** the app is running and healthy: its status is re-read for up to
+90 s before an unhealthy one fails the run. `release.yml` records no GitHub Deployment and does not put the app's
+tag back after a failed deploy.
 
 Prerequisites, one-time per application: `build_pack` set to `dockerimage`, the GHCR image name set,
 and **`is_auto_deploy_enabled` set to `false`** — otherwise the GitHub-App webhook and this workflow
@@ -580,32 +571,35 @@ race on every merge and the webhook deploys the *previous* tag.
 
 ### GitHub Releases: "Latest" is what runs in production
 
-Every new tag gets a GitHub Release whose notes are the PR titles since the previous `v*` tag. Its
-first line says where that version stands:
+Every new tag gets a GitHub Release whose notes are the PR titles since the previous `v*` tag. With a
+`coolify-app`, the lines above the notes say where that version stands:
 
-| First line | Meaning | Latest? |
+| Line | Meaning | Latest? |
 | --- | --- | --- |
-| `⏳ deploying` | tag minted, Coolify deploy queued | no |
-| `✅ live in production <UTC>` | Coolify reported the deployment `finished` and the app still points at this tag | **yes** |
-| `❌ deploy failed (<status>)` | Coolify ended `failed` / `cancelled-by-user` / `error`; the job fails | no |
-| `❌ deploy not started` | a Coolify step before the wait failed (set env, point, `/deploy`); the job fails | no |
-| `❔ deploy state unknown (timeout)` | no terminal status within 10 min; the job fails | no |
+| `⏳ prod deploying` | written before the first Coolify call; replaced by the outcome | no |
+| `✅ prod <UTC>` | the deployment finished, the app is running and healthy and still points at this tag | **yes** |
+| `❌ prod deploy failed <UTC> (<stage>)` | the deploy failed or was cancelled; the job fails. `<stage>` is `queued`, `image`, `deploying`, `health`, `version` or `cancelled` | no |
+| `⏸ prod superseded by <tag>` | the deploy ended after a newer merge had already moved the app on | no |
+| `❔ prod deploy outcome not recorded <UTC>` | the deploy step ended without writing an outcome | no |
 | `❔ created on re-run; deploy state not checked` | a re-run found the tag but no Release | no |
-| `⏸ superseded by <tag>` | the deploy ended (any status) after a newer merge had already moved the app on | no |
 
-So the repo page's **Latest** badge is the version Coolify confirmed. A tag-only caller (no
-`coolify-app-uuid`) has nothing to wait for; its Release is Latest at once, with no state line.
+Releases made by earlier versions of this workflow keep their `✅ live in production <UTC>` line.
 
-- **The Release step runs after `Deploy`**, so a GitHub API hiccup can never stop a deploy. It
-  still runs when a Coolify step failed, so that failure is labelled `❌ deploy not started`.
+So the repo page's **Latest** badge is the version Coolify confirmed. A tag-only caller has nothing to wait for; its
+Release is Latest at once, with no state line.
+
+- **A GitHub API hiccup does not stop a deploy.** A Release write that fails, or takes more than 60 s, is a warning
+  in the deploy step. The next step then confirms the Release: after a good deploy it writes whatever is missing, and
+  if it cannot, the job fails, so a green run never leaves a stale Release.
 - **A re-run never deploys.** Redeploying on "Re-run jobs" would undo a manual tag-swap rollback
   (the rolled-back version is still the highest tag). A re-run only creates a missing Release, as
-  `❔ created on re-run; deploy state not checked`. After a failed deploy, fix the cause, run
-  `/deploy` by hand, and set the state line with `gh release edit`.
-- A `⏸ superseded` mark also covers an older deploy that Coolify cancelled or failed after a newer
-  merge had already pointed the app elsewhere.
-- Waiting holds the runner for the deploy's length (~70 s for a Next.js app, at most 10 min). The
-  runner host has a fixed number of job slots, so each release holds one while it waits.
+  `❔ created on re-run; deploy state not checked`. After a failed deploy, fix the cause, then check the app's
+  image tag and `APP_VERSION` before running `/deploy` by hand: they hold the failed version only when the failure
+  came after the tag was written (stage `deploying`, `health` or `version`). After stage `queued` or `image` the
+  tag may still be the previous version, so set both first, or `/deploy` starts the old one again. Then set the
+  state line with `gh release edit`.
+- Waiting holds the runner for the deploy's length (~70 s for a Next.js app; at most 10 min plus the health
+  re-reads). The runner host has a fixed number of job slots, so each release holds one while it waits.
 - With Coolify's health check on, `finished` means the new container passed it. Measured 2026-12-17 on
   Coolify 4.7.10 with a check that could not pass: the deployment ended `failed`, the old container kept
   serving, and no request failed. ⚠️ With the check off, Coolify waits only if it has registered the

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # sync-coolify.sh
 #
-# Writes a Coolify app's port and health check from the contract's family, then reads them back: the same writes
-# and the same read-back as release.yml's "Sync Coolify from build.yml" step (which keeps its own inline copy for
-# single-target callers). Values are fixed per family, never contract fields. Coolify's settings must be right before
+# Writes a Coolify app's port and health check from the contract's family, then reads them back. Run by promote.yml
+# (per environment) and by release.yml's "Sync Coolify from build.yml" step (a single-app contract), in both before
+# anything is deployed. Values are fixed per family, never contract fields. Coolify's settings must be right before
 # the deploy that starts the image listening on 80. go: Coolify's own check runs through CMD-SHELL and distroless has
 # no shell, so it stays off and the image's exec-form HEALTHCHECK does the job. Response bodies are never printed.
 #

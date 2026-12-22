@@ -381,12 +381,12 @@ class ContractTests(unittest.TestCase):
         finally:
             shutil.rmtree(d)
 
-    def test_the_two_log_sanitisers_are_identical(self):
+    def test_the_log_sanitisers_are_identical(self):
         with open(READ) as f:
             here = re.search(r"^JQ_SAFE='(.*)'$", f.read(), re.M).group(1)
-        with open(os.path.join(ROOT, ".github", "workflows", "release.yml")) as f:
-            there = re.search(r"^\s*JQ_SAFE: '(.*)'$", f.read(), re.M).group(1)
-        self.assertEqual(here, there)
+        for script in ("deploy-env.sh", "sync-coolify.sh"):
+            with self.subTest(script=script), open(os.path.join(ROOT, "scripts", script)) as f:
+                self.assertEqual(here, re.search(r"^JQ_SAFE='(.*)'$", f.read(), re.M).group(1))
 
     def test_keys_equal_as_final_text_are_duplicates(self):
         # A plain TRUE is a boolean to yq and a quoted "TRUE" a string, but both become the JSON key TRUE.
