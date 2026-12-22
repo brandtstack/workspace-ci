@@ -35,6 +35,10 @@ if argv[:1] == ["api"] and any("/deployments" in a for a in argv):
     path_arg = [a for a in argv if a.startswith("repos/")][0]
     body = json.loads(sys.stdin.read() or "{}") if "--input" in argv else {}
     state.setdefault("dep_calls", []).append([path_arg, body])
+    if state.get("hang_dep_status_once") and path_arg.endswith("/statuses"):
+        state["hang_dep_status_once"] = False   # recorded, then never answered in time
+        save()
+        os.execvp("sleep", ["sleep", "30"])
     save()
     if state.get("fail_deployments"):
         sys.stderr.write("HTTP 403: fake failure\n")
@@ -75,10 +79,14 @@ if argv[:1] == ["release"] and len(argv) >= 3:
         save()
         sys.stderr.write("HTTP 502: fake transient failure\n")
         sys.exit(1)
-    if sub in state.get("hang_once", []):
+    if sub in state.get("hang_once", []) and state.get("hang_skip", 0) > 0:
+        state["hang_skip"] -= 1   # "hang_skip": N. The first N such calls answer as usual.
+    elif sub in state.get("hang_once", []):
         # The call never returns in time; the caller's `timeout` ends it. exec: the signal must reach the sleeper,
-        # not leave a child holding the caller's output pipe open.
+        # not leave a child holding the caller's output pipe open. "hang_marker": a file that says it has started.
         state["hang_once"].remove(sub)
+        if state.get("hang_marker"):
+            open(state["hang_marker"], "w").close()
         save()
         os.execvp("sleep", ["sleep", "30"])
     if sub in state.get("fail", []):

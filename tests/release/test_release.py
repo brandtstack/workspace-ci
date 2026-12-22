@@ -284,6 +284,22 @@ def rows():
         and r["rel"][VER]["body"] == pending and not latest(r), r["out"])
     r = confirm("superseded", "⏸ prod superseded by v9.9.9\n" + notes)
     add("confirm superseded: no gh write at all", r["rc"] == 0 and not writes(r) and not latest(r), json.dumps(r["calls"]) + r["out"])
+    r = confirm("superseded", pending)
+    add("confirm superseded, still ⏳: the ⏸ line replaces it, not Latest, notes kept",
+        r["rc"] == 0 and after(r) == "⏸ prod superseded by a newer version\n" + notes and not latest(r)
+        and not [c for c in r["calls"] if "--latest" in c], json.dumps(r["calls"]) + after(r) + r["out"])
+    r = confirm("superseded")
+    add("confirm superseded, no Release: created with the ⏸ line, not Latest",
+        r["rc"] == 0 and after(r).startswith("⏸ prod superseded by a newer version\n") and len(creates(r)) == 1
+        and "--latest=false" in creates(r)[0] and not latest(r) and not edits(r), json.dumps(r["calls"]) + after(r) + r["out"])
+    r = confirm("superseded", pending, fail=["edit"])
+    add("confirm superseded and the write fails: the job fails with an error",
+        r["rc"] != 0 and "::error::%s was superseded, but its Release could not be updated." % VER in r["out"]
+        and r["rel"][VER]["body"] == pending and not latest(r), r["out"])
+    r = confirm("ok", done, fail_once=["view"])
+    add("confirm ok, the first read fails once: read again, no second ✅ line, Latest",
+        r["rc"] == 0 and latest(r) and r["rel"][VER]["body"] == done and writes(r) == [["release", "edit", VER, "--latest"]],
+        json.dumps(r["calls"]) + r["out"])
     for line in ("❌ prod deploy failed 2026-12-22T10:00Z (deploying)", "⏸ prod superseded by v9.9.9",
                  "❔ prod deploy outcome not recorded 2026-12-22T10:00Z"):
         r = confirm("", line + "\n" + notes)

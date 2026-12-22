@@ -27,8 +27,8 @@
 # The Release gets scripts/record.sh lines: pending first, then ok, failed or superseded. A write that fails or takes
 # longer than RECORD_TIMEOUT is a ::warning:: and changes nothing else: the pending line is written before the first
 # Coolify call, and a GitHub call that hangs must not hold up (or prevent) the deploy. A caller that needs the Release
-# to be right checks it afterwards. `timeout` runs the write in its own process group, so a cancel that lands during
-# a write is handled when that write returns: at once normally, after at most RECORD_TIMEOUT when the write hangs.
+# to be right checks it afterwards. A cancel that lands during a write is handled at once: a pending write is ended
+# and replaced by the cancelled line; an outcome write is let finish, after the restore when the deploy had failed.
 # On exit 0 the step output "outcome" is ok or superseded (a caller writes its "left" line only for ok).
 # --deployments: passed to record.sh (mirrors the outcome as a GitHub Deployment).
 # --previous: the version the app ran before (promote.yml reads it first). Arguments are checked before any call:
@@ -119,16 +119,26 @@ restore_own=""            # mine, unmoved or no once the tag has been re-read fo
 tag_write=""              # "", done or failed: the restore's image tag write
 ver_write=""              # "", done or failed: the restore's APP_VERSION write
 sleeper=""
+recorder=""               # the Release write now running, if any
 status=""                 # the deployment's terminal status, once known
 running=no                # yes when the last app read that answered had this version's tag and a status starting with "running"
 kept_said=false
 rec() {   # rec KIND [DETAIL]
   local opts=(--repo "$repo")
   if [ "$deployments" = true ]; then opts+=(--deployments); [ -z "$dep_id" ] || opts+=(--deployment-id "$dep_id"); fi
-  local out
-  out="$(timeout "$RECORD_TIMEOUT" bash "$HERE/record.sh" "${opts[@]}" "$1" "$env_name" "$VER" "${2:-}")" || { echo "::warning::could not write the Release line"; return 0; }
-  printf '%s\n' "$out"
+  # In the background and waited for, like the sleeps: a cancel then runs the trap at once and does not sit out a
+  # write that hangs. The output goes to a file, so what a write printed before it failed or timed out is still read:
+  # a pending write that created the GitHub Deployment and then hung has already printed its id.
+  local out rc=0 f="$T/record.out"
+  : > "$f"
+  timeout "$RECORD_TIMEOUT" bash "$HERE/record.sh" "${opts[@]}" "$1" "$env_name" "$VER" "${2:-}" > "$f" & recorder=$!
+  wait "$recorder" || rc=$?
+  recorder=""
+  out="$(cat "$f")"
+  [ -z "$out" ] || printf '%s\n' "$out"
   case "$1" in pending) dep_id="$(printf '%s\n' "$out" | sed -n 's/^deployment_id=\([0-9][0-9]*\)$/\1/p' | tail -n1)" ;; esac
+  [ "$rc" = 0 ] || echo "::warning::could not write the Release line"
+  return 0
 }
 
 version_body() {   # APP_VERSION upsert body, built by jq so no value is ever spliced into JSON text
@@ -204,6 +214,17 @@ on_cancel() {
   trap '' TERM INT   # the second signal of the pair must not cut the record short; children inherit the ignore
   [ -z "$sleeper" ] || kill "$sleeper" 2>/dev/null || true
   echo "::warning::cancelled while in stage ${cur_stage}"
+  if [ -n "$recorder" ]; then
+    if [ -z "$outcome_kind" ]; then
+      kill "$recorder" 2>/dev/null || true   # the pending write: the cancelled line below replaces it
+    else
+      # An outcome line is being written: it is let finish (it ends by itself after RECORD_TIMEOUT at most), but a
+      # failed deploy's restore goes first, so a write that hangs cannot keep the app's tag on the failed version.
+      [ "$outcome_kind" != failed ] || restore
+      wait "$recorder" 2>/dev/null || true
+    fi
+    recorder=""
+  fi
   # An outcome line already started (or written): it stands, no "cancelled" line is added.
   if [ -z "$outcome_kind" ]; then
     outcome_kind=failed; outcome_stage="$cur_stage"

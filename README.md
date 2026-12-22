@@ -593,8 +593,11 @@ Release is Latest at once, with no state line.
   if it cannot, the job fails, so a green run never leaves a stale Release.
 - **A re-run never deploys.** Redeploying on "Re-run jobs" would undo a manual tag-swap rollback
   (the rolled-back version is still the highest tag). A re-run only creates a missing Release, as
-  `❔ created on re-run; deploy state not checked`. After a failed deploy, fix the cause, run
-  `/deploy` by hand (the app's tag is still the failed version), and set the state line with `gh release edit`.
+  `❔ created on re-run; deploy state not checked`. After a failed deploy, fix the cause, then check the app's
+  image tag and `APP_VERSION` before running `/deploy` by hand: they hold the failed version only when the failure
+  came after the tag was written (stage `deploying`, `health` or `version`). After stage `queued` or `image` the
+  tag may still be the previous version, so set both first, or `/deploy` starts the old one again. Then set the
+  state line with `gh release edit`.
 - Waiting holds the runner for the deploy's length (~70 s for a Next.js app; at most 10 min plus the health
   re-reads). The runner host has a fixed number of job slots, so each release holds one while it waits.
 - With Coolify's health check on, `finished` means the new container passed it. Measured 2026-12-17 on

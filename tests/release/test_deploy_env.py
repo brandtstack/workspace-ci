@@ -30,18 +30,20 @@ NOTES = "## What's Changed\n* feat: a change\n"
 
 
 class Rec(tr.Stub):
-    """The stub, plus a log of every request as (method, path)."""
+    """The stub, plus a log of every request as (method, path), and when each arrived."""
     reqs = []
+    stamps = []   # (method, time.time()), same order as reqs
 
     def log_request(self, code="-", size="-"):
+        Rec.stamps.append((self.command, time.time()))
         Rec.reqs.append((self.command, self.path.split("?")[0] + ("?" + self.path.split("?")[1] if "?" in self.path else "")))
 
 
 def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=None, extra_state=None, cancel_after_polls=None,
-        cancel_in_outcome=None, cancel_after_app_gets=None):
+        cancel_in_outcome=None, cancel_after_app_gets=None, cancel_in_hang=False):
     tr.Stub.script, tr.Stub.polls, tr.Stub.app, tr.Stub.patches = dict(script or {}), 0, {}, []
     tr.Stub.app_gets = 0
-    Rec.reqs = []
+    Rec.reqs, Rec.stamps = [], []
     base = tempfile.mkdtemp()
     try:
         state = os.path.join(base, "gh-state.json")
@@ -50,6 +52,8 @@ def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=N
         if cancel_in_outcome:
             # the pending edit is the first one; every edit after it is slow
             st0["slow_edit"] = {"after": 1, "secs": cancel_in_outcome, "marker": marker}
+        if cancel_in_hang:
+            st0["hang_marker"] = marker
         json.dump(st0, open(state, "w"))
         bindir = os.path.join(base, "bin")
         os.makedirs(bindir)
@@ -74,7 +78,8 @@ def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=N
         e.update(env or {})
         e = {k: v for k, v in e.items() if v is not None}
         cmd = ["bash", "--noprofile", "--norc", "-eo", "pipefail", script_path, *argv]
-        if cancel_after_polls is None and cancel_after_app_gets is None and not cancel_in_outcome:
+        hung_at = ended_at = None
+        if cancel_after_polls is None and cancel_after_app_gets is None and not cancel_in_outcome and not cancel_in_hang:
             r = subprocess.run(cmd, env=e, capture_output=True, text=True, cwd=base, timeout=60)
         else:
             # What a GitHub cancel does: SIGINT, then SIGTERM, once the script is waiting between polls.
@@ -87,6 +92,12 @@ def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=N
                 while not os.path.exists(marker) and time.time() - t0 < 30 and pr.poll() is None:
                     time.sleep(0.02)
                 time.sleep(0.1)
+            elif cancel_in_hang:
+                # once a gh call has started to hang
+                while not os.path.exists(marker) and time.time() - t0 < 30 and pr.poll() is None:
+                    time.sleep(0.02)
+                hung_at = time.time()
+                time.sleep(0.2)
             elif cancel_after_app_gets is not None:
                 while tr.Stub.app_gets < cancel_after_app_gets and time.time() - t0 < 30 and pr.poll() is None:
                     time.sleep(0.05)
@@ -105,9 +116,11 @@ def run(port, argv, *, script_path, env=None, releases=None, script=None, fail=N
                 pr.kill()
                 o, _ = pr.communicate()
                 o += "\n[test: the script did not exit after SIGINT and SIGTERM]"
+            ended_at = time.time()
             r = subprocess.CompletedProcess(cmd, pr.returncode, o, "")
         st = json.load(open(state))
-        return {"rc": r.returncode, "stdout": r.stdout, "out": r.stdout + r.stderr, "calls": st["calls"],
+        return {"rc": r.returncode, "took": ended_at - hung_at if hung_at else None, "hung_at": hung_at,
+                "stamps": list(Rec.stamps), "stdout": r.stdout, "out": r.stdout + r.stderr, "calls": st["calls"],
                 "rel": st["releases"], "dep": st.get("dep_calls", []), "reqs": list(Rec.reqs),
                 "argv": open(argv_log).read(), "output": open(out_file).read(), "left": sorted(os.listdir(rt))}
     finally:
@@ -496,6 +509,13 @@ def rows(port):
     add("gh-hangs: a pending write that hangs is cut off with a warning; the deploy still happens, exit 0, ✅, within seconds",
         r["rc"] == 0 and "::warning::could not write the Release line" in r["out"] and len([m for m, _ in r["reqs"] if m == "POST"]) == 1
         and re.fullmatch("✅ test " + ts, lines(r)[0]) and "outcome=ok" in r["output"].splitlines() and took < 15, "%.1fs " % took + r["out"])
+    r = deploy(port, extra=["--deployments"], releases=rel(NOTES), script=ok_script,
+               extra_state={"hang_dep_status_once": True}, env={"RECORD_TIMEOUT": "1"})
+    statuses = [(d[0], d[1].get("state")) for d in r["dep"] if d[0].endswith("/statuses")]
+    add("gh-hangs: a pending write cut off after creating the Deployment: what it printed is kept, and the outcome sets the status on that same id",
+        r["rc"] == 0 and "deployment_id=4242" in r["stdout"].split("\n") and "::warning::could not write the Release line" in r["out"]
+        and statuses == [("repos/owner/repo/deployments/4242/statuses", "in_progress"), ("repos/owner/repo/deployments/4242/statuses", "success")],
+        json.dumps(r["dep"]) + r["out"])
     add("gh-hangs: the default time limit of a Release write is 60 s", "RECORD_TIMEOUT:-60" in open(DEPLOY).read())
     r = deploy(port, releases=pend, script={"deployments": [(200, "in_progress"), (200, "finished")], "app_override": {"status": "running:healthy"}})
     blob = r["out"] + r["argv"] + json.dumps(r["calls"]) + json.dumps(r["rel"])
@@ -554,6 +574,27 @@ def rows(port):
     marked = [l for l in lines(r) if l.startswith(STATE_MARKS)]
     add("cancel during the superseded line: one ⏸ line, exit 0, outcome=superseded written",
         r["rc"] == 0 and marked == ["⏸ test superseded by v9.9.9"] and "outcome=superseded" in r["output"].splitlines(), str(r["rc"]) + r["out"] + body(r))
+
+    # ---- a cancel that lands while a Release write hangs ----
+    for label, releases, sub in (("edit", rel(NOTES), "edit"), ("create", {}, "create")):
+        r = deploy(port, releases=releases, script=fin, extra_state={"hang_once": [sub]}, cancel_in_hang=True,
+                   env={"RECORD_TIMEOUT": "30"})
+        add("cancel while the pending write hangs (%s): exits at once, ❌ (cancelled) on the Release, no Coolify call, stage=queued last" % label,
+            r["rc"] != 0 and r["took"] is not None and r["took"] < 5 and not r["reqs"]
+            and re.fullmatch("❌ test deploy failed " + ts + r" \(cancelled\)", lines(r)[0]) and "⏳" not in body(r)
+            and r["stdout"].rstrip("\n").split("\n")[-1] == "stage=queued" and "outcome=" not in r["output"],
+            "%s rc=%s " % (r["took"], r["rc"]) + r["out"] + str(r["rel"]))
+
+    # The failed write hangs for RECORD_TIMEOUT: the restore must not wait for it.
+    r = deploy(port, releases=pend, script={"deployments": [(200, "failed")]}, extra=["--previous", "v1.2.2"],
+               extra_state={"hang_once": ["edit"], "hang_skip": 1}, cancel_in_hang=True, env={"RECORD_TIMEOUT": "3"})
+    patched = [t - r["hung_at"] for m, t in r["stamps"] if m == "PATCH" and r["hung_at"] and t > r["hung_at"]]
+    add("cancel while a failed outcome write hangs, with --previous: both restore PATCHes go out while it still hangs, "
+        "then the write is waited for: exit 1, stage=deploying last, no cancelled line",
+        r["rc"] == 1 and len(patched) == 2 and max(patched) < 2 and r["took"] is not None and 2 < r["took"] < 7
+        and "restored the app's tag to v1.2.2" in r["out"] and "cancelled" not in body(r)
+        and r["stdout"].rstrip("\n").split("\n")[-1] == "stage=deploying",
+        "took=%s patched=%s rc=%s " % (r["took"], patched, r["rc"]) + r["out"] + body(r))
 
     # ---- a failed or cancelled deploy puts the app's tag back ----
     OLDV = "v1.2.2"

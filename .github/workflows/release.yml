@@ -410,7 +410,8 @@ jobs:
       #   outcome ok          the "✅ prod" line must be there, no "⏳ prod deploying" line left, and the Release
       #                       Latest. Whatever is missing is written again; if that fails, the job fails. A good
       #                       deploy with a stale Release is never a green run.
-      #   outcome superseded  nothing to do.
+      #   outcome superseded  the "⏸ prod superseded" line must be there and no pending line left; written again if
+      #                       not, and the job fails if that fails. Never Latest.
       #   anything else       (the deploy failed, or the script never got to record) a Release that is missing, or
       #                       has no outcome line for prod, gets "❔ prod deploy outcome not recorded"; never Latest.
       # A tag-only caller is Latest at once. A re-run creates a missing Release as "❔" and touches nothing else.
@@ -436,8 +437,12 @@ jobs:
             has() {
               awk -v p="$1" '!/^(⏳|✅|❌|❔|⏸|↩)/ { exit } index($0, p) == 1 { found = 1 } END { exit !found }' "$B"
             }
+            # Read twice before believing there is no Release: one failed read would add a second outcome line.
             exists=true
-            gh release view "$VER" --json body -q .body > "$B" 2>/dev/null || exists=false
+            if ! gh release view "$VER" --json body -q .body > "$B" 2>/dev/null; then
+              sleep "${RETRY_SLEEP:-5}"
+              gh release view "$VER" --json body -q .body > "$B" 2>/dev/null || exists=false
+            fi
             case "${OUTCOME:-}" in
               ok)
                 if [ "$exists" = true ] && has "✅ prod " && ! has "⏳ prod deploying"; then
@@ -455,7 +460,15 @@ jobs:
                   fi
                 fi ;;
               superseded)
-                echo "Release ${VER}: superseded, nothing to confirm" ;;
+                if [ "$exists" = true ] && has "⏸ prod " && ! has "⏳ prod deploying"; then
+                  echo "Release ${VER}: superseded, and it says so"
+                else
+                  echo "::warning::${VER} was superseded, but its Release does not say so; writing the line again"
+                  if ! bash "$REC" --repo "$GITHUB_REPOSITORY" superseded prod "$VER" "a newer version"; then
+                    echo "::error::${VER} was superseded, but its Release could not be updated."
+                    exit 1
+                  fi
+                fi ;;
               *)
                 if [ "$exists" = true ] && ! has "⏳ prod deploying" && { has "❌ prod " || has "⏸ prod " || has "❔ prod "; }; then
                   echo "Release ${VER}: the deploy's outcome is recorded"
