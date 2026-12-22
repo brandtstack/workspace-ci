@@ -40,12 +40,12 @@
 # APP_VERSION at the same moment is not a case handled here. Best effort: a refused write is a ::warning:: and
 # changes nothing else; it never starts a deployment. A superseded deploy restores nothing.
 #
-# One case restores nothing although the deploy failed: the deployment finished and the last read of the app says it
-# is running (stage health or version, or a cancel there). Coolify ends a deployment `finished` only after the swap, so
+# One case restores nothing although the deploy failed: the deployment finished and the last read of the app that
+# answered shows this version's tag and a status that starts with "running" (stage health, or a cancel there). Coolify ends a deployment `finished` only after the swap, so
 # the container that runs is this version; putting the record back would leave it naming a version that is not the
 # one serving, and a later restart would silently start the older image. The failure is still recorded and exit 1
 # stands; the record keeps this version and its real status. A finished deployment whose app is not running (exited,
-# unreadable) is restored as before, so a restart does not pull the version that died.
+# never readable) or whose tag is absent or malformed is handled as before, so a restart does not pull the version that died.
 #
 # A cancelled run (GitHub sends SIGINT, then SIGTERM, to the step's process group): once the pending line is written
 # and no outcome is recorded yet, a trap records "failed <env> <version> cancelled" (best effort; the Deployment ends
@@ -114,7 +114,7 @@ tag_write=""              # "", done or failed: the restore's image tag write
 ver_write=""              # "", done or failed: the restore's APP_VERSION write
 sleeper=""
 status=""                 # the deployment's terminal status, once known
-running=no                # yes when the last read of the app record says its status starts with "running"
+running=no                # yes when the last app read that answered had this version's tag and a status starting with "running"
 kept_said=false
 rec() {   # rec KIND [DETAIL]
   local opts=(--repo "$repo")
@@ -308,7 +308,7 @@ shown=""
 health=bad
 appstatus=""
 read_app() {
-  tag_state=none; shown=""; health=bad; appstatus=""; running=no
+  tag_state=none; shown=""; health=bad; appstatus=""   # `running` is kept: it changes only when a read succeeds
   if [ "$(call 15 GET "${API}/applications/${uuid}")" = "200" ]; then
     # A 200 must be one JSON object whose tag is absent or a non-empty string; anything else is malformed.
     tag_state=$(jq -rs --arg v "$VER" 'if length != 1 or (.[0] | type) != "object" then "malformed"
@@ -321,8 +321,14 @@ read_app() {
       then (.[0].status as $s | if ($s | type) == "string" and ($s | startswith("running")) and (($s | contains("unhealthy")) | not) then "ok" else "bad" end)
       else "bad" end' "$R" 2>/dev/null || echo bad)
     appstatus=$(jq -rs "$JQ_SAFE$JQ_DOC"'doc | (.status // "none") | safe' "$R" 2>/dev/null || echo unknown)
-    running=$(jq -rs 'if length == 1 and (.[0] | type) == "object" and (.[0].status | type) == "string" and (.[0].status | startswith("running"))
-      then "yes" else "no" end' "$R" 2>/dev/null || echo no)
+    # Assigned only here, after a read that answered: a cancel that lands during a later read's call must still see
+    # what the last completed read said. The tag has to be this version too: it is what says which version runs.
+    if [ "$tag_state" = same ]; then
+      running=$(jq -rs 'if length == 1 and (.[0] | type) == "object" and (.[0].status | type) == "string" and (.[0].status | startswith("running"))
+        then "yes" else "no" end' "$R" 2>/dev/null || echo no)
+    else
+      running=no
+    fi
   fi
 }
 # After a finished deployment Coolify's status can lag the container swap by a few seconds (it may still say

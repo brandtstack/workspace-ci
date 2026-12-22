@@ -454,6 +454,15 @@ def rows(port):
             and (want_rc == 0 or (last(r) == "stage=health" and "(health)" in lines(r)[0]
                                   and r["out"].count("leaving the app's tag and APP_VERSION on " + VER) == 1)),
             str(r["rc"]) + json.dumps(tr.Stub.patches) + r["out"] + body(r))
+    r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_codes": [200, 500], "app_override": {"status": "running:unhealthy"}},
+               extra=["--previous", OLDV], env={"HEALTH_TIMEOUT": "3", "HEALTH_INTERVAL": "0.5"})
+    add("restore: running on the first read, later reads fail: the last read that answered decides, nothing put back",
+        r["rc"] == 1 and len(tr.Stub.patches) == 2 and tr.Stub.app_gets > 1
+        and "leaving the app's tag and APP_VERSION on " + VER in r["out"], str(r["rc"]) + json.dumps(tr.Stub.patches) + r["out"])
+    r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_tag": None, "app_override": {"status": "running:healthy"}},
+               extra=["--previous", OLDV])
+    add("restore: finished and running but the record has no tag: the keep rule does not apply (the tag is what names the version)",
+        r["rc"] == 1 and last(r) == "stage=version" and "leaving the app's tag" not in r["out"], str(r["rc"]) + r["out"])
     r = deploy(port, releases=pend, script={"deployments": [(200, "in_progress"), (200, "failed")], "app_override": {"status": "running:healthy"}},
                extra=["--previous", OLDV])
     add("restore: a FAILED deployment with the app running (the old container) still restores",
