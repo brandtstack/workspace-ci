@@ -27,8 +27,9 @@
 # The Release gets scripts/record.sh lines: pending first, then ok, failed or superseded. A write that fails or takes
 # longer than RECORD_TIMEOUT is a ::warning:: and changes nothing else: the pending line is written before the first
 # Coolify call, and a GitHub call that hangs must not hold up (or prevent) the deploy. A caller that needs the Release
-# to be right checks it afterwards. On exit 0 the step output
-# "outcome" is ok or superseded (a caller writes its "left" line only for ok).
+# to be right checks it afterwards. `timeout` runs the write in its own process group, so a cancel that lands during
+# a write is handled when that write returns: at once normally, after at most RECORD_TIMEOUT when the write hangs.
+# On exit 0 the step output "outcome" is ok or superseded (a caller writes its "left" line only for ok).
 # --deployments: passed to record.sh (mirrors the outcome as a GitHub Deployment).
 # --previous: the version the app ran before (promote.yml reads it first). Arguments are checked before any call:
 # --version and --previous must be vX.Y.Z, --uuid 8-64 lowercase letters and digits; anything else exits 2.
