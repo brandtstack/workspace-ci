@@ -38,6 +38,8 @@ if argv[:1] == ["api"] and any("/deployments" in a for a in argv):
     if state.get("hang_dep_status_once") and path_arg.endswith("/statuses"):
         state["hang_dep_status_once"] = False   # recorded, then never answered in time
         save()
+        if state.get("hang_marker"):
+            open(state["hang_marker"], "w").close()
         os.execvp("sleep", ["sleep", "30"])
     save()
     if state.get("fail_deployments"):

@@ -585,6 +585,15 @@ def rows(port):
             and r["stdout"].rstrip("\n").split("\n")[-1] == "stage=queued" and "outcome=" not in r["output"],
             "%s rc=%s " % (r["took"], r["rc"]) + r["out"] + str(r["rel"]))
 
+    r = deploy(port, extra=["--deployments"], releases=rel(NOTES), script=fin, extra_state={"hang_dep_status_once": True},
+               cancel_in_hang=True, env={"RECORD_TIMEOUT": "30"})
+    statuses = [(d[0], d[1].get("state")) for d in r["dep"] if d[0].endswith("/statuses")]
+    add("cancel while the pending write's Deployment status hangs: ❌ (cancelled) on the Release, and that same Deployment ends failure",
+        r["rc"] != 0 and r["took"] is not None and r["took"] < 5 and not r["reqs"]
+        and re.fullmatch("❌ test deploy failed " + ts + r" \(cancelled\)", lines(r)[0]) and "⏳" not in body(r)
+        and statuses == [("repos/owner/repo/deployments/4242/statuses", "in_progress"), ("repos/owner/repo/deployments/4242/statuses", "failure")]
+        and "no --deployment-id" not in r["out"], "%s rc=%s " % (r["took"], r["rc"]) + json.dumps(r["dep"]) + r["out"])
+
     # The failed write hangs for RECORD_TIMEOUT: the restore must not wait for it.
     r = deploy(port, releases=pend, script={"deployments": [(200, "failed")]}, extra=["--previous", "v1.2.2"],
                extra_state={"hang_once": ["edit"], "hang_skip": 1}, cancel_in_hang=True, env={"RECORD_TIMEOUT": "3"})

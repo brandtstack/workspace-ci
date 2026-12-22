@@ -217,6 +217,11 @@ on_cancel() {
   if [ -n "$recorder" ]; then
     if [ -z "$outcome_kind" ]; then
       kill "$recorder" 2>/dev/null || true   # the pending write: the cancelled line below replaces it
+      wait "$recorder" 2>/dev/null || true
+      # It may already have created the GitHub Deployment: the cancelled line below must end that one.
+      if [ -z "$dep_id" ] && [ -f "$T/record.out" ]; then
+        dep_id="$(sed -n 's/^deployment_id=\([0-9][0-9]*\)$/\1/p' "$T/record.out" | tail -n1)"
+      fi
     else
       # An outcome line is being written: it is let finish (it ends by itself after RECORD_TIMEOUT at most), but a
       # failed deploy's restore goes first, so a write that hangs cannot keep the app's tag on the failed version.
