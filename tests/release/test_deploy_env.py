@@ -314,6 +314,11 @@ def rows(port):
         add("deploy-failed: Coolify deployment %s: exit 1, stage=deploying last, ❌ line (deploying)" % st,
             r["rc"] == 1 and r["stdout"].rstrip("\n").split("\n")[-1] == "stage=deploying"
             and re.fullmatch("❌ test deploy failed " + ts + r" \(deploying\)", lines(r)[0]), r["out"] + body(r))
+        r = deploy(port, releases=pend, script={"deployments": [(200, st)], "app_raw": b"<html>edge error</html>"})
+        add("malformed-app: a %s deployment with a malformed app record still reports the failure (stage=deploying)" % st,
+            r["rc"] == 1 and r["stdout"].rstrip("\n").split("\n")[-1] == "stage=deploying"
+            and re.fullmatch("❌ test deploy failed " + ts + r" \(deploying\)", lines(r)[0]) and "✅" not in body(r),
+            r["out"] + body(r))
     r = deploy(port, releases=pend, env={"POLL_TIMEOUT": "1", "POLL_INTERVAL": "1"}, script={"deployments": [(200, "in_progress")]})
     add("append timeout: stage=deploying", r["rc"] == 1 and r["stdout"].rstrip("\n").endswith("stage=deploying")
         and "(deploying)" in lines(r)[0], r["out"])
@@ -359,11 +364,121 @@ def rows(port):
                 r["rc"] == 1 and "422" in r["out"] and planted not in blob and "\n::add-mask::" not in r["out"]
                 and not [f for f in r["left"] if f.endswith(".json")] and (label != "json" or "refused-msg" in r["out"]), r["out"])
     for label, raw in (("json", json.dumps({"message": "refused-msg", "data": [{"key": "X", "value": planted}]}).encode()),
-                       ("not-json", ("<html>" + planted + "</html>").encode())):
+                       ("not-json", ("<html>" + planted + "</html>").encode()),
+                       ("multi-doc", b'{"message":"a"}{"message":"::add-mask::' + planted.encode() + b'"}')):
         r = deploy(port, releases=pend, script={"fail_patch_at": 1, "fail_body": raw})
         blob = r["out"] + r["argv"] + json.dumps(r["calls"]) + json.dumps(r["rel"])
         add("no-body-leak: the tag PATCH, %s failure: code printed, no body" % label,
-            r["rc"] == 1 and "422" in r["out"] and planted not in blob and (label != "json" or "refused-msg" in r["out"]), r["out"])
+            r["rc"] == 1 and "422" in r["out"] and planted not in blob and "\n::add-mask::" not in r["out"]
+            and (label != "json" or "refused-msg" in r["out"]), r["out"])
+
+    # The message of a refused call reaches the log only capped, escaped and on one line.
+    refused = (("env", {"fail_patch_at": 0}), ("tag", {"fail_patch_at": 1}), ("deploy", {"deploy_code": 422}))
+    for call, how in refused:
+        def say(text):
+            return deploy(port, releases=pend, script=dict(how, fail_body=json.dumps({"message": text}).encode()))
+
+        r = say("é" * 400)
+        add("message-cap: %s caps a message at 300 characters without splitting one" % call,
+            r["rc"] == 1 and "é" * 300 in r["out"] and "é" * 301 not in r["out"] and "\ufffd" not in r["out"], r["out"][:600])
+        r = say("first%0A::warning::x%0Dy")
+        add("refused-message: %s escapes percent-encoded line breaks" % call,
+            r["rc"] == 1 and "%0A" not in r["out"] and "%0D" not in r["out"] and "first%250A" in r["out"], r["out"])
+        for label, text in (("mid-line", "x ##[stop-commands]tok"), ("split by a newline", "x #\n#[add-mask]tok"),
+                            ("after a hash", "x ###[add-mask]tok")):
+            r = say(text)
+            add("no-runner-command: %s neutralises a %s ##[ command" % (call, label),
+                r["rc"] == 1 and "422" in r["out"] and "##[" not in r["out"], r["out"])
+        r = say("first\n::warning::injected")
+        add("refused-message: %s keeps a multi-line message on one log line" % call,
+            r["rc"] == 1 and "first::warning::injected" in r["out"] and "\n::warning::" not in r["out"], r["out"])
+
+    # ---- /deploy answers 200: the id and the message ----
+    for bad in ("dep-1\nevil=1", "../x", "", "dep 1"):
+        r = deploy(port, releases=pend, script={"deploy": {"deployments": [{"message": "q", "deployment_uuid": bad}]}})
+        add("safe-output: deployment_uuid %r is refused: stage=queued, not written to GITHUB_OUTPUT, never polled" % bad,
+            r["rc"] == 1 and r["stdout"].rstrip("\n").endswith("stage=queued") and "evil=1" not in r["output"]
+            and "deployment_uuid=" not in r["output"] and not [p for _, p in r["reqs"] if "/deployments/" in p],
+            r["out"] + r["output"])
+    r = deploy(port, releases=pend, script={"deploy": {"deployments": [{"message": "queued"}]}})
+    add("missing-uuid: /deploy 200 without a deployment_uuid fails at stage=queued, queued=true still recorded",
+        r["rc"] == 1 and r["stdout"].rstrip("\n").endswith("stage=queued") and "queued=true" in r["output"].splitlines()
+        and "deployment_uuid=" not in r["output"] and "(queued)" in lines(r)[0], r["out"] + r["output"] + body(r))
+    r = deploy(port, releases=pend, script={"deploy": {"deployments": [
+        {"message": "x ##[stop-commands]tok %0A\n::warning::y", "resource_uuid": planted, "deployment_uuid": "dep-1"}]},
+        "app_override": {"status": "running:healthy"}})
+    add("deploy-message: a successful /deploy prints its message sanitised and nothing else from the body",
+        r["rc"] == 0 and "deploy -> 200: x # #[stop-commands]tok %250A::warning::y" in r["out"].splitlines()
+        and "##[" not in r["out"] and "\n::warning::" not in r["out"]
+        and planted not in r["out"] + r["output"] + json.dumps(r["calls"]) + json.dumps(r["rel"])
+        and "deployment_uuid=dep-1" in r["output"].splitlines(), r["out"])
+
+    # ---- the poll ----
+    healthy = {"status": "running:healthy"}
+    for label, seq, said in (("403 and 502 polls", [(403, "-"), (502, "-"), (200, "finished")], "HTTP 502, retrying"),
+                             ("a non-JSON 200 poll", [(200, "<raw>"), (200, "finished")], "deployment dep-1: unknown")):
+        r = deploy(port, releases=pend, script={"deployments": seq, "app_override": healthy})
+        add("poll-retry: %s are retried, then ok" % label,
+            r["rc"] == 0 and said in r["out"] and re.fullmatch("✅ test " + ts, lines(r)[0]) and "outcome=ok" in r["output"].splitlines(),
+            r["out"] + body(r))
+    r = deploy(port, releases=pend, script={"deployments": [(200, b'{"status":"running"}{"status":"::warning::injected"}'), (200, "finished")],
+                                            "app_override": healthy})
+    add("multi-doc: a polled status prints no line per document", r["rc"] == 0 and "\n::warning::" not in r["out"], r["out"])
+    for label, status in (("several documents, each finished", b'{"status":"finished"}{"status":"finished"}'),
+                          ("finished plus a newline", "finished\n")):
+        r = deploy(port, releases=pend, script={"deployments": [(200, status)], "app_override": healthy},
+                   env={"POLL_TIMEOUT": "1", "POLL_INTERVAL": "0.2"})
+        add("exact-status: a polled status of %s is not terminal (timeout, stage=deploying, no ✅)" % label,
+            r["rc"] == 1 and r["stdout"].rstrip("\n").endswith("stage=deploying") and "ended: timeout" in r["out"]
+            and "✅" not in body(r) and "outcome=" not in r["output"], r["out"][-600:] + body(r))
+
+    # ---- the app record after a finished deployment ----
+    prod_pend = rel("⏳ prod deploying\n" + NOTES)
+    latest_edits = lambda r: [c for c in r["calls"] if "--latest" in c]
+    for label, tag in (("a control character", VER + "\u0007"), ("a trailing newline", VER + "\n"),
+                       ("a C1 control", VER + "\u0085"), ("a 300+-character suffix", VER + "x" * 400)):
+        r = deploy(port, env_name="prod", releases=prod_pend, script={"app_tag": tag, "app_override": healthy})
+        add("live-check: a tag differing from the version by %s is superseded, not ok, no --latest" % label,
+            r["rc"] == 0 and lines(r)[0].startswith("⏸ prod superseded by ") and "✅" not in body(r)
+            and "outcome=superseded" in r["output"].splitlines() and not latest_edits(r) and not r["rel"][VER]["latest"],
+            r["out"] + body(r))
+    r = deploy(port, releases=pend, script={"app_tag": "\u0007"})
+    add("superseded: a tag with nothing printable still reads 'superseded by a newer version'",
+        r["rc"] == 0 and lines(r)[0] == "⏸ test superseded by a newer version" and "✅" not in body(r), r["out"] + body(r))
+    good_doc = json.dumps({"docker_registry_image_tag": VER, "status": "running:healthy"}).encode()
+    for label, raw in (("several documents", good_doc + good_doc),
+                       ("trailing garbage", good_doc + b" garbage"),
+                       ("truncated JSON", b'{"docker_registry_image_tag":"v9'),
+                       ("an HTML page", b"<html>edge error</html>"), ("an empty body", b""),
+                       ("a false tag", b'{"docker_registry_image_tag":false}'),
+                       ("a numeric tag", b'{"docker_registry_image_tag":9}'),
+                       ("an empty tag", b'{"docker_registry_image_tag":""}')):
+        r = deploy(port, env_name="prod", releases=prod_pend, script={"app_raw": raw})
+        add("malformed-app: %s on a 200 never marks ok or Latest (stage=version)" % label,
+            r["rc"] == 1 and r["stdout"].rstrip("\n").endswith("stage=version") and "(version)" in lines(r)[0]
+            and "✅" not in body(r) and "outcome=" not in r["output"] and not latest_edits(r) and not r["rel"][VER]["latest"],
+            r["out"] + body(r))
+
+    # ---- every Coolify call has a time limit: 30 s for a write, 15 s for a read ----
+    r = deploy(port, releases=pend, script={"app_override": healthy})
+    tok = r["argv"].split("\0")
+    limits = [(tok[tok.index("-X", i) + 1], tok[i + 1]) for i, t in enumerate(tok) if t == "--max-time"]
+    add("timeout: every curl call sets --max-time (30 for PATCH and POST, 15 for GET)",
+        r["rc"] == 0 and limits == [("PATCH", "30"), ("PATCH", "30"), ("POST", "30"), ("GET", "15"), ("GET", "15")], str(limits))
+
+    # ---- gh failing during the script ----
+    ok_script = {"app_override": healthy}
+    for label, releases, extra_state in (("edit", rel(NOTES), {"fail_once": ["edit"] * 3}),
+                                         ("create", {}, {"fail_once": ["create"]})):
+        r = deploy(port, releases=releases, script=ok_script, extra_state=extra_state)
+        add("gh-fails: a pending write that fails (%s) only warns; the deploy still happens, exit 0, ✅" % label,
+            r["rc"] == 0 and "::warning::could not write the Release line" in r["out"]
+            and len([m for m, _ in r["reqs"] if m == "POST"]) == 1 and re.fullmatch("✅ test " + ts, lines(r)[0])
+            and "outcome=ok" in r["output"].splitlines(), r["out"])
+    r = deploy(port, env_name="prod", releases={}, script=ok_script, fail=["edit"])
+    add("gh-fails: today's behaviour: an ok write that fails only warns: exit 0, outcome=ok, Release stays ⏳ and not Latest",
+        r["rc"] == 0 and "::warning::could not write the Release line" in r["out"] and "outcome=ok" in r["output"].splitlines()
+        and lines(r)[0] == "⏳ prod deploying" and "✅" not in body(r) and not r["rel"][VER]["latest"], r["out"] + body(r))
     r = deploy(port, releases=pend, script={"deployments": [(200, "in_progress"), (200, "finished")], "app_override": {"status": "running:healthy"}})
     blob = r["out"] + r["argv"] + json.dumps(r["calls"]) + json.dumps(r["rel"])
     add("no-body-leak: a successful run leaks nothing from the Coolify bodies", planted not in blob, "planted value found")

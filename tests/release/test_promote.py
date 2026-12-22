@@ -544,10 +544,10 @@ def rows(port):
         planted not in blob and not any(FX[k] in x["out"] for x in res.values() for k in ("BEARER", "CFID", "CFSEC", "GH_TOKEN")), "")
 
     # ---- sync-coolify.sh and read-app-tag.sh ----
-    def sync(fam, tool, script=None, uuid=PROD_UUID):
+    def sync(fam, tool, script=None, uuid=PROD_UUID, env=None):
         s = Scenario(port, script=script)
         try:
-            r = s.run("deploy", "Sync Coolify from build.yml", {"UUID": uuid, "FAMILY": fam, "TOOLCHAIN": tool, "ENV_NAME": "prod", "VERSION": VER})
+            r = s.run("deploy", "Sync Coolify from build.yml", {"UUID": uuid, "FAMILY": fam, "TOOLCHAIN": tool, "ENV_NAME": "prod", "VERSION": VER, **(env or {})})
             return dict(r, patches=list(tr.Stub.patches))
         finally:
             s.close()
@@ -569,6 +569,22 @@ def rows(port):
     add("sync: a uuid that is not uuid-shaped is refused before any call", r["rc"] != 0 and r["reqs"] == [], r["out"])
     r = sync("spa", "node", script={"app_code": 500})
     add("sync: an unreadable app after the PATCH fails", r["rc"] == 1 and "read the app back" in r["out"], r["out"])
+    r = sync("spa", "node", script={"as_numbers": True, "app_override": {"ports_exposes": 80}})
+    add("sync: Coolify storing booleans as 1/0 and ports as numbers still matches", r["rc"] == 0 and "matches build.yml" in r["out"], r["out"])
+    for secret in ("BEARER", "CFID", "CFSEC"):
+        r = sync("spa", "node", env={secret: ""})
+        add("sync: a missing %s fails before any call" % secret, r["rc"] == 1 and "::error::" in r["out"] and r["reqs"] == [], r["out"])
+    hostile = "v ##[add-mask]tok %0A::warning::x\n::notice::y"
+    r = sync("go", "go", script={"app_override": {"ports_exposes": hostile}})
+    add("sync: a hostile read-back value is sanitised in the log",
+        r["rc"] == 1 and "ports_exposes" in r["out"] and "##[" not in r["out"] and "%0A" not in r["out"]
+        and "\n::warning::" not in r["out"] and "\n::notice::" not in r["out"], r["out"])
+    r = sync("go", "go", script={"app_raw": b'{"ports_exposes":"80","health_check_enabled":false}{"ports_exposes":"::warning::x"}'})
+    add("sync: a multi-document read-back is refused",
+        r["rc"] == 1 and "read-back is not JSON" in r["out"] and "\n::warning::" not in r["out"], r["out"])
+    for label, fam, tool in (("an unknown family", "nope", "node"), ("an unknown toolchain", "custom", "ruby")):
+        r = sync(fam, tool)
+        add("sync: %s is refused before any call" % label, r["rc"] == 1 and "::error::" in r["out"] and r["reqs"] == [], r["out"])
 
     for tagval, want in (("v3.4.5", "v3.4.5"), ("latest", ""), ("v1.2", ""), ("v1.2.3\n::warning::x", ""), ("##[add-mask]x", "")):
         s = Scenario(port, script={"app_tag": tagval})
