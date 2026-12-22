@@ -16,18 +16,14 @@ on:
       # When false, only the git tag is minted and no registry work happens.
       # app.yml always publishes :sha-<head>, so its callers leave this on.
       publish-image: { type: boolean, default: true }
-      # Coolify application uuid. When empty (the default) no deploy is
-      # attempted and this workflow behaves exactly as it did before —
-      # that guard is what lets apps migrate one at a time.
-      coolify-app-uuid: { type: string, default: '' }
-      # JSON for runs-on. Private repos on the self-hosted Acer runner pass
-      # '["self-hosted","priv-ci"]'. The default stays GitHub-hosted, so this public repo and
-      # every caller that does not opt in never touch the Acer. NEVER set it from a public repo.
+      # JSON for runs-on. A private repo on a self-hosted runner passes '["self-hosted","<label>"]'. The default
+      # stays GitHub-hosted, so this public repo and every caller that does not opt in never touch a
+      # self-hosted runner. NEVER set it from a public repo.
       runner: { type: string, default: '"ubuntu-latest"' }
       # Contract mode (callers of app.yml): the Coolify app comes from the caller's .github/build.yml
       # (`coolify-app`), and before deploying, the release writes the app's port and health check from
       # the contract's family (spec D6: Coolify follows the repo; hand edits are overwritten on every
-      # release). coolify-app-uuid must then be empty: one source for the target.
+      # release). Without it the workflow only mints the tag and the Release.
       contract: { type: boolean, default: false }
     outputs:
       # The version this run minted (vX.Y.Z), or empty when it minted nothing (the commit was already tagged: a
@@ -59,13 +55,6 @@ jobs:
       # this must be explicit: resolving the merged PR's head SHA reads the
       # commit->PR association, which 403s without it on a private repo.
       pull-requests: read
-    env:
-      # Coolify text reaches the runner's log parser only through this filter: `%` is escaped (the runner decodes
-      # %0A in ::error:: text), control characters are removed (no second log line), `##[` commands are broken up.
-      # For display only: it is lossy, so never compare its output. Kept identical to contract/read.sh (tested).
-      JQ_SAFE: 'def safe: tostring | .[:300] | gsub("%"; "%25") | gsub("[[:cntrl:]]"; "") | gsub("##\\["; "# #[");'
-      # Used with `jq -s`: a body holding several JSON documents would otherwise print one line per document.
-      JQ_DOC: 'def doc: if length == 1 then .[0] else error("not one document") end;'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -113,15 +102,14 @@ jobs:
         run: bash "$RUNNER_TEMP/ws-ci/contract/read.sh" .github/build.yml
 
       # The one place the Coolify target is decided; every Coolify step below reads steps.target.outputs.uuid.
-      # Legacy mode: the coolify-app-uuid input, unchanged. Contract mode: build.yml's coolify-app.
-      # A contract with `environments` has no target here: the uuid stays empty, so every Coolify step below is
-      # skipped. This workflow then only mints the version, promotes the image, tags and creates the Release;
+      # Contract mode: build.yml's coolify-app. Without a contract there is no target: the workflow only tags.
+      # A contract with `environments` has no target here either: the uuid stays empty, so every Coolify step below
+      # is skipped. This workflow then only mints the version, promotes the image, tags and creates the Release;
       # promote.yml deploys (recording a GitHub Deployment needs a scope this workflow must not ask for).
       - name: Resolve the Coolify target
         id: target
         env:
           CONTRACT: ${{ inputs.contract }}
-          INPUT_UUID: ${{ inputs.coolify-app-uuid }}
           APPS: ${{ steps.contract.outputs.coolify-app }}
           ENVIRONMENTS: ${{ steps.contract.outputs.environments }}
           FAMILY: ${{ steps.contract.outputs.family }}
@@ -130,12 +118,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$CONTRACT" != "true" ]; then
-            echo "uuid=${INPUT_UUID}" >> "$GITHUB_OUTPUT"
+            echo "uuid=" >> "$GITHUB_OUTPUT"
             exit 0
-          fi
-          if [ -n "$INPUT_UUID" ]; then
-            echo "::error::contract: true takes the Coolify app from .github/build.yml; drop the coolify-app-uuid input"
-            exit 1
           fi
           if [ -n "${ENVIRONMENTS:-}" ]; then
             if [ -n "$APPS" ]; then
@@ -339,6 +323,7 @@ jobs:
           fi
           echo "image checks ran for ${IMAGE}:sha-${HEAD}"
 
+      # scripts/sync-coolify.sh, the same script promote.yml runs.
       # Contract mode only, and before anything is minted: the image is not promoted and no tag is
       # pushed until Coolify holds the contract's settings, so a refused PATCH (token scope) or a
       # mismatch fails a run that a plain re-run retries in full (the already-tagged guard would
@@ -360,62 +345,7 @@ jobs:
           BEARER: ${{ secrets.COOLIFY_TOKEN }}
           CFID:   ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CFSEC:  ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-        run: |
-          set -euo pipefail
-          if [ -z "${BEARER:-}" ] || [ -z "${CFID:-}" ] || [ -z "${CFSEC:-}" ]; then
-            echo "::error::contract mode needs COOLIFY_TOKEN, CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET."
-            exit 1
-          fi
-          # A custom app takes its toolchain's settings (a node image is checked like next/spa; a go image like go).
-          case "$FAMILY" in
-            custom) kind="${TOOLCHAIN:-}" ;;
-            go) kind=go ;;
-            next|spa) kind=node ;;
-            *) kind="" ;;
-          esac
-          case "$kind" in
-            node)
-              want='{"ports_exposes":"80","health_check_enabled":true,"health_check_type":"http","health_check_scheme":"http","health_check_method":"GET","health_check_host":"127.0.0.1","health_check_port":"80","health_check_path":"/healthz","health_check_return_code":200,"health_check_interval":5,"health_check_timeout":5,"health_check_retries":10,"health_check_start_period":5}' ;;
-            go)
-              want='{"ports_exposes":"80","health_check_enabled":false}' ;;
-            *) echo "::error::no Coolify settings for family '${FAMILY}' with toolchain '${TOOLCHAIN:-}'"; exit 1 ;;
-          esac
-          API="https://coolify.brandtstack.com/api/v1/applications/${UUID}"
-          R="$RUNNER_TEMP/coolify-sync.json"
-          trap 'rm -f "$R"' EXIT
-          call() {   # $1 = method, $2 = body or ''; prints the HTTP code, body goes to $R
-            curl -sS --max-time 30 -o "$R" -w '%{http_code}' -X "$1" \
-              -H "Authorization: Bearer ${BEARER}" \
-              -H "CF-Access-Client-Id: ${CFID}" \
-              -H "CF-Access-Client-Secret: ${CFSEC}" \
-              -H 'Content-Type: application/json' \
-              ${2:+-d "$2"} "$API" 2>/dev/null || echo 000
-          }
-          code=$(call PATCH "$want")
-          echo "settings PATCH -> ${code}"
-          if [ "$code" != "200" ]; then
-            msg=$(jq -rs "$JQ_SAFE$JQ_DOC"'doc | (.message // empty) | strings | safe' "$R" 2>/dev/null || true)
-            echo "::error::Coolify refused the settings PATCH (HTTP ${code}${msg:+: ${msg}}). 401/403 means COOLIFY_TOKEN cannot write applications. Nothing was promoted, tagged or deployed; a re-run retries."
-            exit 1
-          fi
-          code=$(call GET '')
-          if [ "$code" != "200" ]; then
-            echo "::error::could not read the app back (HTTP ${code}); nothing was promoted, tagged or deployed."
-            exit 1
-          fi
-          # Compare as strings; Coolify may store a bool as 1/0 and a port as a number.
-          diff=$(jq -rs --argjson want "$want" "$JQ_SAFE$JQ_DOC"'
-            def norm: if . == true or . == 1 then "true" elif . == false or . == 0 then "false" else tostring end;
-            doc as $got | $want | to_entries[]
-            | (if (.value | type) == "boolean" then (.value | norm) else (.value | tostring) end) as $w
-            | (if (.value | type) == "boolean" then ($got[.key] | norm) else ($got[.key] | tostring) end) as $g
-            | select($w != $g) | "\(.key): want \($w), Coolify has \($g)" | safe' "$R" 2>/dev/null) || diff="read-back is not JSON"
-          if [ -n "$diff" ]; then
-            printf '%s\n' "$diff" | while IFS= read -r l; do echo "::error::$l"; done
-            echo "::error::Coolify did not store the contract settings; nothing was promoted, tagged or deployed."
-            exit 1
-          fi
-          echo "Coolify ${UUID} matches build.yml (family ${FAMILY}, toolchain ${kind}): $(jq -c 'keys' <<<"$want")"
+        run: bash "$RUNNER_TEMP/ws-ci/scripts/sync-coolify.sh"
 
       - name: Promote the tested image to ${{ steps.ver.outputs.version }}
         if: steps.guard.outputs.skip == 'false' && inputs.publish-image
@@ -450,157 +380,43 @@ jobs:
           # workflows (GitHub loop prevention). Harmless today; Phase 2's
           # tag-triggered deploy will need a PAT or app token.
 
-      # One copy of the Release state-line writer, sourced by the steps below. always(): the
-      # Mark step must find it even when an earlier step failed.
-      - name: Write the Release state helper
-        if: always()
-        run: |
-          cat > "$RUNNER_TEMP/release-state.sh" <<'SH'
-          # set_state LINE [--latest]: replace the Release's state line (or prepend one), keep the notes.
-          set_state() {
-            if ! gh release view "$VER" --json body -q .body > "$RUNNER_TEMP/raw.md" 2>/dev/null; then
-              # The Create step failed: make the Release here, so a good deploy is still recorded.
-              printf '%s\n' "$1" > "$RUNNER_TEMP/new.md"
-              gh release create "$VER" --verify-tag --generate-notes --title "$VER" \
-                --latest=false --notes-file "$RUNNER_TEMP/new.md"
-              if [ -n "${2:-}" ]; then gh release edit "$VER" "$2"; fi
-              echo "Release ${VER} (created late): $1"
-              return 0
-            fi
-            # gh adds a trailing newline; drop trailing blank lines so edits never accumulate them
-            awk 'NF{for(;n>0;n--)print "";print;next}{n++}' "$RUNNER_TEMP/raw.md" > "$RUNNER_TEMP/body.md"
-            if head -n1 "$RUNNER_TEMP/body.md" | grep -qE '^(⏳|✅|❌|❔|⏸|↩)'; then
-              tail -n +2 "$RUNNER_TEMP/body.md" > "$RUNNER_TEMP/rest.md"
-            else
-              cp "$RUNNER_TEMP/body.md" "$RUNNER_TEMP/rest.md"
-            fi
-            { printf '%s\n' "$1"; cat "$RUNNER_TEMP/rest.md"; } > "$RUNNER_TEMP/new.md"
-            gh release edit "$VER" --notes-file "$RUNNER_TEMP/new.md" ${2:+"$2"}
-            echo "Release ${VER}: $1"
-          }
-          SH
-
-      # ---- Coolify: point the app at the version just promoted, then deploy ----
-      # Guarded on the resolved target (steps.target), so repos that have not migrated are untouched.
+      # ---- Coolify: point the app at the version just promoted, deploy, wait, and record it ----
+      # scripts/deploy-env.sh, the same script promote.yml runs, for the single environment `prod`. It writes the
+      # Release lines itself (pending first, then the outcome), sets APP_VERSION and the image tag, deploys, polls,
+      # and checks the app is running and healthy. No --deployments: a GitHub Deployment needs a scope this
+      # workflow must not ask for. No --previous: a failed deploy leaves the app's configured tag where it is.
+      # Guarded on the resolved target (steps.target), so a caller without a Coolify app is untouched.
       #
-      # Why two calls: /deploy accepts a docker_tag input but rejects it unless
-      # pull_request_id is also set ("docker_tag requires pull_request_id",
-      # DeployController.php). So the tag must be persisted on the application
-      # first. This is a constraint of the API, not a style choice.
-      #
-      # Base URL is the public, Cloudflare-Access-gated endpoint: a GitHub-hosted
-      # runner cannot reach the Coolify host's loopback :8000.
-      - name: Set APP_VERSION on the Coolify application
-        if: steps.guard.outputs.skip == 'false' && inputs.publish-image && steps.target.outputs.uuid != ''
-        env:
-          UUID:   ${{ steps.target.outputs.uuid }}
-          VER:    ${{ steps.v.outputs.version }}
-          BEARER: ${{ secrets.COOLIFY_TOKEN }}
-          CFID:   ${{ secrets.CF_ACCESS_CLIENT_ID }}
-          CFSEC:  ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-        run: |
-          set -euo pipefail
-          if [ -z "${BEARER:-}" ] || [ -z "${CFID:-}" ] || [ -z "${CFSEC:-}" ]; then
-            echo "::error::coolify-app-uuid was set but one or more Coolify secrets are missing."
-            echo "::error::Need COOLIFY_TOKEN, CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET."
-            exit 1
-          fi
-          # SOURCE_COMMIT is not populated for a dockerimage build pack, so the
-          # running version has to be injected explicitly.
-          #
-          # Uses the /envs/bulk endpoint, NOT plain PATCH /envs: the plain
-          # endpoint only UPDATES and returns 404 "Environment variable not
-          # found." when the key does not exist yet, so the very first release
-          # for each app would fail. /envs/bulk upserts.
-          # Verified non-destructive (create_bulk_envs iterates the submitted
-          # items and updates-or-creates each; it contains no delete/whereNotIn),
-          # so this cannot disturb DATABASE_URL or the ACCESS_* vars.
-          # Note the success status is 201, not 200.
-          # The body can echo env values: only the HTTP code and a one-line .message are printed.
-          R="$RUNNER_TEMP/coolify-env.json"
-          trap 'rm -f "$R"' EXIT
-          code=$(curl -sS --max-time 30 -o "$R" -w '%{http_code}' -X PATCH \
-            -H "Authorization: Bearer ${BEARER}" \
-            -H "CF-Access-Client-Id: ${CFID}" \
-            -H "CF-Access-Client-Secret: ${CFSEC}" \
-            -H 'Content-Type: application/json' \
-            -d "{\"data\":[{\"key\":\"APP_VERSION\",\"value\":\"${VER}\",\"is_buildtime\":false,\"is_runtime\":true,\"is_preview\":false}]}" \
-            "https://coolify.brandtstack.com/api/v1/applications/${UUID}/envs/bulk")
-          echo "APP_VERSION upsert -> ${code}"
-          if [ "$code" != "200" ] && [ "$code" != "201" ]; then
-            msg=$(jq -rs "$JQ_SAFE$JQ_DOC"'doc | (.message // empty) | strings | safe' "$R" 2>/dev/null || true)
-            echo "::error::Coolify refused the APP_VERSION upsert (HTTP ${code}${msg:+: ${msg}})."
-            exit 1
-          fi
-
-      - name: Point the Coolify application at ${{ steps.v.outputs.version }}
-        if: steps.guard.outputs.skip == 'false' && inputs.publish-image && steps.target.outputs.uuid != ''
-        env:
-          UUID:   ${{ steps.target.outputs.uuid }}
-          VER:    ${{ steps.v.outputs.version }}
-          BEARER: ${{ secrets.COOLIFY_TOKEN }}
-          CFID:   ${{ secrets.CF_ACCESS_CLIENT_ID }}
-          CFSEC:  ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-        run: |
-          set -euo pipefail
-          R="$RUNNER_TEMP/coolify-patch.json"
-          trap 'rm -f "$R"' EXIT
-          code=$(curl -sS --max-time 30 -o "$R" -w '%{http_code}' -X PATCH \
-            -H "Authorization: Bearer ${BEARER}" \
-            -H "CF-Access-Client-Id: ${CFID}" \
-            -H "CF-Access-Client-Secret: ${CFSEC}" \
-            -H 'Content-Type: application/json' \
-            -d "{\"docker_registry_image_tag\":\"${VER}\"}" \
-            "https://coolify.brandtstack.com/api/v1/applications/${UUID}")
-          echo "image tag PATCH -> ${code}"
-          if [ "$code" != "200" ]; then
-            msg=$(jq -rs "$JQ_SAFE$JQ_DOC"'doc | (.message // empty) | strings | safe' "$R" 2>/dev/null || true)
-            echo "::error::Coolify refused the image tag PATCH (HTTP ${code}${msg:+: ${msg}})."
-            exit 1
-          fi
-
-      # The only step that touches production. A failure here leaves the git tag and the
-      # registry correct. A re-run does NOT redeploy (see Resolve); trigger /deploy by hand.
+      # The only step that touches production. A failure here leaves the git tag and the registry correct. A re-run
+      # does NOT redeploy (see Resolve); deploy by hand. On failure the last line of this step's log is
+      # stage=<queued|image|deploying|health|version>. `exec`: a cancel must reach the script, which then records it.
       - name: Deploy
         id: deploy
         if: steps.guard.outputs.skip == 'false' && inputs.publish-image && steps.target.outputs.uuid != ''
         env:
           UUID:   ${{ steps.target.outputs.uuid }}
+          VER:    ${{ steps.v.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
           BEARER: ${{ secrets.COOLIFY_TOKEN }}
           CFID:   ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CFSEC:  ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-        run: |
-          set -euo pipefail
-          R="$RUNNER_TEMP/coolify-deploy.json"
-          trap 'rm -f "$R"' EXIT
-          code=$(curl -sS --max-time 30 -o "$R" -w '%{http_code}' -X POST \
-            -H "Authorization: Bearer ${BEARER}" \
-            -H "CF-Access-Client-Id: ${CFID}" \
-            -H "CF-Access-Client-Secret: ${CFSEC}" \
-            "https://coolify.brandtstack.com/api/v1/deploy?uuid=${UUID}")
-          msg=$(jq -rs "$JQ_SAFE$JQ_DOC"'doc | (.message // .deployments[0]?.message // empty) | strings | safe' "$R" 2>/dev/null || true)
-          echo "deploy -> ${code}${msg:+: ${msg}}"
-          if [ "$code" != "200" ]; then
-            echo "::error::Coolify refused the deploy (HTTP ${code}${msg:+: ${msg}})."
-            exit 1
-          fi
-          echo "deployment queued for ${UUID}"
-          echo "queued=true" >> "$GITHUB_OUTPUT"
-          dep=$(jq -rs "$JQ_DOC"'doc | .deployments[0].deployment_uuid // empty' "$R" 2>/dev/null || true)
-          # It goes into GITHUB_OUTPUT and a URL, so only an id-shaped value is accepted.
-          if ! [[ "$dep" =~ ^[A-Za-z0-9_-]+$ ]]; then
-            echo "::error::/deploy returned no usable deployment_uuid; cannot confirm the deploy."
-            exit 1
-          fi
-          echo "deployment_uuid=${dep}" >> "$GITHUB_OUTPUT"
+        run: exec bash "$RUNNER_TEMP/ws-ci/scripts/deploy-env.sh" --uuid "$UUID" --version "$VER" --env prod --repo "$GITHUB_REPOSITORY"
 
-      # The repo's "Latest" Release is the version running in production. It runs after Deploy, so
-      # a GitHub hiccup here never stops a deploy, and whenever the tag exists (!cancelled()), so a
-      # failed Coolify step still leaves a Release for the Mark step to label. A Coolify app starts
-      # "⏳ deploying", not Latest; the Wait step promotes it. A tag-only caller is Latest at once.
-      # A re-run creates a missing Release as "❔" and touches nothing else. Notes are the PR titles
+      # The repo's "Latest" Release is the version running in production. It runs after Deploy and whenever the tag
+      # exists (!cancelled()), so a GitHub hiccup here never stops a deploy and a failed deploy still has a Release.
+      #
+      # With a Coolify target on a first run, the deploy script has already written the Release lines
+      # (scripts/record.sh), and this step confirms them, because the script only warns when a write fails:
+      #   outcome ok          the "✅ prod" line must be there, no "⏳ prod deploying" line left, and the Release
+      #                       Latest. Whatever is missing is written again; if that fails, the job fails. A good
+      #                       deploy with a stale Release is never a green run.
+      #   outcome superseded  nothing to do.
+      #   anything else       (the deploy failed, or the script never got to record) a Release that is missing, or
+      #                       has no outcome line for prod, gets "❔ prod deploy outcome not recorded"; never Latest.
+      # A tag-only caller is Latest at once. A re-run creates a missing Release as "❔" and touches nothing else.
+      # A contract with `environments` gets no state line here; promote.yml writes them. Notes are the PR titles
       # since the previous v* tag (gh prepends --notes-file text to the generated notes).
-      - name: Create the GitHub Release
+      - name: Create or confirm the GitHub Release
         if: ${{ !cancelled() && steps.v.outputs.version != '' && (steps.tag.outcome == 'success' || steps.guard.outputs.skip == 'true') }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -608,8 +424,48 @@ jobs:
           SKIP: ${{ steps.guard.outputs.skip }}
           WAIT: ${{ inputs.publish-image && steps.target.outputs.uuid != '' }}
           ENVIRONMENTS: ${{ steps.contract.outputs.environments }}
+          OUTCOME: ${{ steps.deploy.outputs.outcome }}
         run: |
           set -euo pipefail
+          if [ "$WAIT" = "true" ] && [ "$SKIP" != "true" ]; then
+            REC="$RUNNER_TEMP/ws-ci/scripts/record.sh"
+            B="$RUNNER_TEMP/release-body.md"
+            trap 'rm -f "$B"' EXIT
+            # has LINE-PREFIX: the Release exists and its state block has a line starting with the prefix.
+            # (the state block is the run of leading lines that start with a state mark)
+            has() {
+              awk -v p="$1" '!/^(⏳|✅|❌|❔|⏸|↩)/ { exit } index($0, p) == 1 { found = 1 } END { exit !found }' "$B"
+            }
+            exists=true
+            gh release view "$VER" --json body -q .body > "$B" 2>/dev/null || exists=false
+            case "${OUTCOME:-}" in
+              ok)
+                if [ "$exists" = true ] && has "✅ prod " && ! has "⏳ prod deploying"; then
+                  # The line landed; marking Latest again is harmless and covers a Latest write that was lost.
+                  if ! gh release edit "$VER" --latest; then
+                    echo "::error::${VER} is live, but its Release could not be marked Latest."
+                    exit 1
+                  fi
+                  echo "Release ${VER}: confirmed live and Latest"
+                else
+                  echo "::warning::${VER} is live, but its Release does not say so; writing the line again"
+                  if ! bash "$REC" --repo "$GITHUB_REPOSITORY" ok prod "$VER"; then
+                    echo "::error::${VER} is live, but its Release could not be updated."
+                    exit 1
+                  fi
+                fi ;;
+              superseded)
+                echo "Release ${VER}: superseded, nothing to confirm" ;;
+              *)
+                if [ "$exists" = true ] && ! has "⏳ prod deploying" && { has "❌ prod " || has "⏸ prod " || has "❔ prod "; }; then
+                  echo "Release ${VER}: the deploy's outcome is recorded"
+                else
+                  bash "$REC" --repo "$GITHUB_REPOSITORY" unrecorded prod "$VER" \
+                    || echo "::warning::could not write the 'outcome not recorded' line on Release ${VER}"
+                fi ;;
+            esac
+            exit 0
+          fi
           if gh release view "$VER" >/dev/null 2>&1; then
             echo "Release ${VER} exists"
             exit 0
@@ -620,8 +476,6 @@ jobs:
             : > "$RUNNER_TEMP/notes.md"; latest="--latest=false"
           elif [ "$SKIP" = "true" ]; then
             printf '%s\n' "❔ created on re-run; deploy state not checked" > "$RUNNER_TEMP/notes.md"; latest="--latest=false"
-          elif [ "$WAIT" = "true" ]; then
-            printf '%s\n' "⏳ deploying" > "$RUNNER_TEMP/notes.md"; latest="--latest=false"
           else
             : > "$RUNNER_TEMP/notes.md"; latest="--latest"
           fi
@@ -633,122 +487,5 @@ jobs:
             fi
             [ "$try" = 3 ] || sleep "${RETRY_SLEEP:-5}"
           done
-          echo "::error::could not create Release ${VER}; the deploy is unaffected (the Wait step creates it late)."
+          echo "::error::could not create Release ${VER}."
           exit 1
-
-      # "Deploy" only queues. Poll until Coolify reports a terminal status, then mark the Release.
-      # Whatever the status, if the app no longer points at $VER a newer merge took over:
-      # superseded (and an older deploy finishing last must not take Latest). Otherwise finished
-      # -> Latest; failed/cancelled/error -> failed; no terminal status in time -> unknown. The last
-      # two fail the job. A non-200 poll (Access edge, Coolify restarting) is retried until the
-      # timeout. Response bodies are never printed and never outlive the step: the deployment
-      # record embeds the application, env included.
-      - name: Wait for the deployment and mark the Release
-        id: wait
-        if: ${{ !cancelled() && steps.deploy.outcome == 'success' && steps.guard.outputs.skip == 'false' && inputs.publish-image && steps.target.outputs.uuid != '' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VER:    ${{ steps.v.outputs.version }}
-          UUID:   ${{ steps.target.outputs.uuid }}
-          DEP:    ${{ steps.deploy.outputs.deployment_uuid }}
-          BEARER: ${{ secrets.COOLIFY_TOKEN }}
-          CFID:   ${{ secrets.CF_ACCESS_CLIENT_ID }}
-          CFSEC:  ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-          POLL_INTERVAL: '10'
-          POLL_TIMEOUT:  '600'
-        run: |
-          set -euo pipefail
-          . "$RUNNER_TEMP/release-state.sh"
-          API="https://coolify.brandtstack.com/api/v1"
-          R="$RUNNER_TEMP/coolify.json"
-          trap 'rm -f "$R"' EXIT
-          get() {   # $1 = API path; prints the HTTP code, body goes to $R
-            curl -sS --max-time 15 -o "$R" -w '%{http_code}' \
-              -H "Authorization: Bearer ${BEARER}" \
-              -H "CF-Access-Client-Id: ${CFID}" \
-              -H "CF-Access-Client-Secret: ${CFSEC}" \
-              "${API}$1" 2>/dev/null || echo 000
-          }
-
-          status=timeout
-          deadline=$(( $(date +%s) + POLL_TIMEOUT ))
-          while :; do
-            code=$(get "/deployments/${DEP}")
-            if [ "$code" = "200" ]; then
-              # Matched raw inside jq: a shell substitution would drop a trailing newline from the status.
-              s=$(jq -rs "$JQ_DOC"'doc | .status as $s
-                | if any(("finished", "failed", "cancelled-by-user", "error"); . == $s) then $s else empty end' "$R" 2>/dev/null || true)
-              case "$s" in
-                finished|failed|cancelled-by-user|error) status="$s"; break ;;
-              esac
-              echo "deployment ${DEP}: $(jq -rs "$JQ_SAFE$JQ_DOC"'doc | (.status // "unknown") | safe' "$R" 2>/dev/null || echo unknown)"
-            else
-              echo "deployment poll -> HTTP ${code}, retrying"
-            fi
-            [ "$(date +%s)" -lt "$deadline" ] || break
-            sleep "$POLL_INTERVAL"
-          done
-
-          echo "deployment ${DEP} ended: ${status}"
-          if [ "$status" = "timeout" ]; then
-            set_state "❔ deploy state unknown (timeout)"
-            echo "::error::Coolify deployment ${DEP} did not finish within ${POLL_TIMEOUT}s."
-            exit 1
-          fi
-
-          # Compared raw inside jq (a shell substitution would drop trailing newlines); `shown` is for display only.
-          tag_state=none
-          shown=""
-          if [ "$(get "/applications/${UUID}")" = "200" ]; then
-            # A 200 must be one JSON object whose tag is absent or a non-empty string; anything else is malformed.
-            tag_state=$(jq -rs --arg v "$VER" 'if length != 1 or (.[0] | type) != "object" then "malformed"
-              else .[0].docker_registry_image_tag as $t
-                | if $t == null then "none"
-                  elif ($t | type) != "string" or $t == "" then "malformed"
-                  elif $t == $v then "same" else "moved" end end' "$R" 2>/dev/null || echo malformed)
-            shown=$(jq -rs "$JQ_SAFE$JQ_DOC"'doc | (.docker_registry_image_tag // empty) | safe' "$R" 2>/dev/null || true)
-          fi
-          # Only same, or a failed read or absent tag after a finished deploy, may reach the live branch below.
-          # A deploy that already failed keeps its failure state whatever the app record looks like.
-          case "$tag_state" in
-            same|moved|none) ;;
-            *)
-              if [ "$status" = "finished" ]; then
-                set_state "❔ deploy state unknown (malformed app record)"
-                echo "::error::Coolify returned a malformed app record; ${VER} was not marked live."
-                exit 1
-              fi ;;
-          esac
-          if [ "$tag_state" = "moved" ]; then
-            set_state "⏸ superseded by ${shown:-a newer version}"
-            echo "deployment ${DEP} ended '${status}'; the app has moved on to ${shown:-a newer version}"
-          elif [ "$status" = "finished" ]; then
-            # A failed read or absent tag after a finished deploy is still a finished deploy.
-            [ "$tag_state" != "none" ] || echo "::warning::could not read the app's image tag; marking ${VER} live"
-            set_state "✅ live in production $(date -u +%Y-%m-%dT%H:%M:%SZ)" --latest
-          else
-            set_state "❌ deploy failed (${status})"
-            echo "::error::Coolify deployment ${DEP} ended '${status}'; ${VER} is not in production."
-            exit 1
-          fi
-
-      # A Coolify step before the wait failed, so the Wait step never ran and the Release (created
-      # above anyway) still says "⏳ deploying". If /deploy had already queued it, say "unconfirmed". Gated on Wait being SKIPPED: when Wait itself ran
-      # and failed (say a gh error after a good deploy), it is not "never started".
-      - name: Mark a Release whose deploy never started
-        if: failure() && steps.guard.outputs.skip == 'false' && steps.wait.outcome == 'skipped' && inputs.publish-image && steps.target.outputs.uuid != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VER: ${{ steps.v.outputs.version }}
-          QUEUED: ${{ steps.deploy.outputs.queued }}
-        run: |
-          set -euo pipefail
-          [ -n "$VER" ] && [ -f "$RUNNER_TEMP/release-state.sh" ] || exit 0
-          . "$RUNNER_TEMP/release-state.sh"
-          first=$(gh release view "$VER" --json body -q .body 2>/dev/null | head -n1 || true)
-          if [ "$first" != "⏳ deploying" ]; then exit 0; fi
-          if [ "${QUEUED:-}" = "true" ]; then
-            set_state "❔ deploy queued; state not confirmed"   # /deploy said yes, then gave no uuid to poll
-          else
-            set_state "❌ deploy not started"
-          fi

@@ -75,6 +75,12 @@ if argv[:1] == ["release"] and len(argv) >= 3:
         save()
         sys.stderr.write("HTTP 502: fake transient failure\n")
         sys.exit(1)
+    if sub in state.get("hang_once", []):
+        # The call never returns in time; the caller's `timeout` ends it. exec: the signal must reach the sleeper,
+        # not leave a child holding the caller's output pipe open.
+        state["hang_once"].remove(sub)
+        save()
+        os.execvp("sleep", ["sleep", "30"])
     if sub in state.get("fail", []):
         save()
         sys.stderr.write("HTTP 500: fake failure\n")

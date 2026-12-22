@@ -2,9 +2,10 @@
 # deploy-env.sh --uuid COOLIFY_UUID --version vX.Y.Z --env test|prod --repo OWNER/NAME [--previous vX.Y.Z] [--deployments]
 #
 # Deploys one Coolify app at one version and waits for the outcome, and records it on the Release (scripts/record.sh).
-# Used by promote.yml; release.yml keeps its own inline steps. Credentials and endpoints come from the environment, never argv: BEARER, CFID, CFSEC, GH_TOKEN,
+# Used by promote.yml (per environment) and by release.yml (a single-app contract, as prod). Credentials and endpoints come from the environment, never argv: BEARER, CFID, CFSEC, GH_TOKEN,
 # COOLIFY_API (default the public Access-gated endpoint; tests point it at a stub), POLL_INTERVAL (10), POLL_TIMEOUT (600),
-# HEALTH_INTERVAL (3) and HEALTH_TIMEOUT (90): how often and for how long the app record is re-read after the deployment finished.
+# HEALTH_INTERVAL (3) and HEALTH_TIMEOUT (90): how often and for how long the app record is re-read after the deployment finished,
+# RECORD_TIMEOUT (60): the most seconds one Release write may take.
 #
 # Order is load-bearing:
 #   1. PATCH /applications/UUID/envs/bulk   APP_VERSION upsert          } stage queued
@@ -23,7 +24,10 @@
 # itself is never contacted. A tag that is no longer the version means a newer merge took over: superseded, exit 0.
 # On failure: exit 1 and "stage=<queued|image|deploying|health|version>" is the LAST line of stdout.
 #
-# The Release gets scripts/record.sh lines: pending first, then ok, failed or superseded. On exit 0 the step output
+# The Release gets scripts/record.sh lines: pending first, then ok, failed or superseded. A write that fails or takes
+# longer than RECORD_TIMEOUT is a ::warning:: and changes nothing else: the pending line is written before the first
+# Coolify call, and a GitHub call that hangs must not hold up (or prevent) the deploy. A caller that needs the Release
+# to be right checks it afterwards. On exit 0 the step output
 # "outcome" is ok or superseded (a caller writes its "left" line only for ok).
 # --deployments: passed to record.sh (mirrors the outcome as a GitHub Deployment).
 # --previous: the version the app ran before (promote.yml reads it first). Arguments are checked before any call:
@@ -96,6 +100,7 @@ POLL_INTERVAL="${POLL_INTERVAL:-10}"
 POLL_TIMEOUT="${POLL_TIMEOUT:-600}"
 HEALTH_INTERVAL="${HEALTH_INTERVAL:-3}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-90}"
+RECORD_TIMEOUT="${RECORD_TIMEOUT:-60}"
 T="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/deploy-env.XXXXXX")"
 R="$T/coolify.json"
 trap 'rm -rf "$T"' EXIT
@@ -120,7 +125,7 @@ rec() {   # rec KIND [DETAIL]
   local opts=(--repo "$repo")
   if [ "$deployments" = true ]; then opts+=(--deployments); [ -z "$dep_id" ] || opts+=(--deployment-id "$dep_id"); fi
   local out
-  out="$(bash "$HERE/record.sh" "${opts[@]}" "$1" "$env_name" "$VER" "${2:-}")" || { echo "::warning::could not write the Release line"; return 0; }
+  out="$(timeout "$RECORD_TIMEOUT" bash "$HERE/record.sh" "${opts[@]}" "$1" "$env_name" "$VER" "${2:-}")" || { echo "::warning::could not write the Release line"; return 0; }
   printf '%s\n' "$out"
   case "$1" in pending) dep_id="$(printf '%s\n' "$out" | sed -n 's/^deployment_id=\([0-9][0-9]*\)$/\1/p' | tail -n1)" ;; esac
 }

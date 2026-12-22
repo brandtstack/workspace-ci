@@ -553,8 +553,11 @@ def rows(port):
             s.close()
 
     r = sync("spa", "node")
-    want_node = json.loads(re.search(r"want='(\{\"ports_exposes\":\"80\",\"health_check_enabled\":true.*?\})'", open(RELEASE).read()).group(1))
-    add("sync: next/spa/custom-node write the same settings release.yml's own sync writes", r["rc"] == 0 and r["patches"] == [want_node], r["out"] + json.dumps(r["patches"]))
+    want_node = {"ports_exposes": "80", "health_check_enabled": True, "health_check_type": "http", "health_check_scheme": "http",
+                 "health_check_method": "GET", "health_check_host": "127.0.0.1", "health_check_port": "80",
+                 "health_check_path": "/healthz", "health_check_return_code": 200, "health_check_interval": 5,
+                 "health_check_timeout": 5, "health_check_retries": 10, "health_check_start_period": 5}
+    add("sync: next/spa/custom-node write the http check on 127.0.0.1:80/healthz", r["rc"] == 0 and r["patches"] == [want_node], r["out"] + json.dumps(r["patches"]))
     r = sync("go", "go")
     add("sync: go writes port 80 and the Coolify check off", r["rc"] == 0 and r["patches"] == [{"ports_exposes": "80", "health_check_enabled": False}], r["out"] + json.dumps(r["patches"]))
     r = sync("custom", "go")

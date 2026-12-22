@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -197,6 +198,14 @@ def rows(port):
         and lines(r)[0] == "⏳ prod deploying" and not r["rel"][VER]["latest"], json.dumps(r["calls"]))
     r = record(port, "ok", "prod", VER)
     add("no Release + ok prod: created, then Latest", r["rc"] == 0 and r["rel"][VER]["latest"] and lines(r)[0].startswith("✅ prod "), json.dumps(r["calls"]))
+    r = record(port, "unrecorded", "prod", VER, releases=rel("⏳ prod deploying\n⏳ test deploying\n⏳ prod deploying\n" + NOTES))
+    marked = [l for l in lines(r) if l.startswith(STATE_MARKS)]
+    add("unrecorded replaces its own pending line (further stale ones removed): ❔ <env> deploy outcome not recorded <ts>, not Latest",
+        r["rc"] == 0 and len(marked) == 2 and re.fullmatch("❔ prod deploy outcome not recorded " + ts, marked[0])
+        and marked[1] == "⏳ test deploying" and not r["rel"][VER]["latest"] and not any("--latest" in c for c in r["calls"]), body(r))
+    r = record(port, "unrecorded", "prod", VER, releases=rel(legacy + "\n" + NOTES))
+    add("unrecorded appends when there is no pending line",
+        lines(r)[0] == legacy and re.fullmatch("❔ prod deploy outcome not recorded " + ts, lines(r)[1]) and not r["rel"][VER]["latest"], body(r))
     for bad in (("ok", "dev"), ("nope", "prod")):
         r = run(port, [*bad, VER], script_path=RECORD, env={"GH_REPO": "owner/repo"})
         add("record.sh refuses %s" % (bad,), r["rc"] == 2 and not r["calls"], r["out"])
@@ -247,8 +256,9 @@ def rows(port):
         r = record(port, kind, "test", VER, "x", extra=["--deployments", "--deployment-id", "77"], releases=rel("⏳ test deploying\n"))
         add("deployments: %s sets %s on the passed id" % (kind, state),
             r["dep"] == [["repos/owner/repo/deployments/77/statuses", {"state": state}]], json.dumps(r["dep"]) + r["out"])
-    r = record(port, "left", "test", VER, "vB", extra=["--deployments", "--deployment-id", "77"], releases=rel(NOTES))
-    add("deployments: left changes no Deployment", r["dep"] == [], json.dumps(r["dep"]))
+    for kind in ("left", "unrecorded"):
+        r = record(port, kind, "test", VER, "vB", extra=["--deployments", "--deployment-id", "77"], releases=rel(NOTES))
+        add("deployments: %s changes no Deployment" % kind, r["rc"] == 0 and r["dep"] == [], json.dumps(r["dep"]) + r["out"])
     for kind in ("pending", "ok", "failed", "superseded", "left"):
         r = record(port, kind, "prod", VER, "x", releases=rel(NOTES))
         add("deployments: without the flag no Deployments call is made (%s)" % kind,
@@ -476,9 +486,17 @@ def rows(port):
             and len([m for m, _ in r["reqs"] if m == "POST"]) == 1 and re.fullmatch("✅ test " + ts, lines(r)[0])
             and "outcome=ok" in r["output"].splitlines(), r["out"])
     r = deploy(port, env_name="prod", releases={}, script=ok_script, fail=["edit"])
-    add("gh-fails: today's behaviour: an ok write that fails only warns: exit 0, outcome=ok, Release stays ⏳ and not Latest",
+    add("gh-fails: an ok write that fails only warns: exit 0, outcome=ok, Release stays ⏳ and not Latest (the caller confirms the Release)",
         r["rc"] == 0 and "::warning::could not write the Release line" in r["out"] and "outcome=ok" in r["output"].splitlines()
         and lines(r)[0] == "⏳ prod deploying" and "✅" not in body(r) and not r["rel"][VER]["latest"], r["out"] + body(r))
+    # A Release write that hangs: cut off after RECORD_TIMEOUT, and the deploy goes on.
+    t0 = time.time()
+    r = deploy(port, releases=rel(NOTES), script=ok_script, extra_state={"hang_once": ["edit"]}, env={"RECORD_TIMEOUT": "1"})
+    took = time.time() - t0
+    add("gh-hangs: a pending write that hangs is cut off with a warning; the deploy still happens, exit 0, ✅, within seconds",
+        r["rc"] == 0 and "::warning::could not write the Release line" in r["out"] and len([m for m, _ in r["reqs"] if m == "POST"]) == 1
+        and re.fullmatch("✅ test " + ts, lines(r)[0]) and "outcome=ok" in r["output"].splitlines() and took < 15, "%.1fs " % took + r["out"])
+    add("gh-hangs: the default time limit of a Release write is 60 s", "RECORD_TIMEOUT:-60" in open(DEPLOY).read())
     r = deploy(port, releases=pend, script={"deployments": [(200, "in_progress"), (200, "finished")], "app_override": {"status": "running:healthy"}})
     blob = r["out"] + r["argv"] + json.dumps(r["calls"]) + json.dumps(r["rel"])
     add("no-body-leak: a successful run leaks nothing from the Coolify bodies", planted not in blob, "planted value found")

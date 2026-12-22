@@ -11,9 +11,10 @@
 #   failed     "❌ ENV deploy failed <ts> (DETAIL)"    (DETAIL: the stage)
 #   left       "↩ left ENV <ts> (now DETAIL)"          (DETAIL: the version that replaced it)
 #   superseded "⏸ ENV superseded by DETAIL"            (DETAIL: the tag now on the app)
+#   unrecorded "❔ ENV deploy outcome not recorded <ts>" (a deploy ran, or may have, and wrote no outcome)
 #
 # Replacement: pending replaces an existing "⏳ ENV deploying" line of the same env in place (a cancelled run leaves
-# one behind; a second is never added). ok, failed and superseded replace the FIRST such line in place and remove any
+# one behind; a second is never added). ok, failed, superseded and unrecorded replace the FIRST such line in place and remove any
 # further "⏳ ENV deploying" lines of that env. Nothing else is ever replaced or removed; legacy lines such as
 # "✅ live in production" are part of the block and never touched. A carriage return at the end of a state-block line
 # (a body saved through the web editor has CRLF line ends) is dropped when reading; lines are written with LF.
@@ -43,7 +44,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 kind="${1:-}"; env_name="${2:-}"; VER="${3:-}"; detail="${4:-}"
-case "$kind" in pending|ok|failed|left|superseded) ;; *) echo "record.sh: kind must be pending|ok|failed|left|superseded" >&2; exit 2 ;; esac
+case "$kind" in pending|ok|failed|left|superseded|unrecorded) ;; *) echo "record.sh: kind must be pending|ok|failed|left|superseded|unrecorded" >&2; exit 2 ;; esac
 case "$env_name" in test|prod) ;; *) echo "record.sh: env must be test or prod" >&2; exit 2 ;; esac
 [ -n "$VER" ] || { echo "record.sh: version required" >&2; exit 2; }
 if [ -n "$dep_id" ] && [[ ! "$dep_id" =~ ^[0-9]+$ ]]; then echo "record.sh: --deployment-id must be a number" >&2; exit 2; fi
@@ -56,6 +57,7 @@ case "$kind" in
   failed)     line="❌ ${env_name} deploy failed ${ts} (${detail})" ;;
   left)       line="↩ left ${env_name} ${ts} (now ${detail})" ;;
   superseded) line="⏸ ${env_name} superseded by ${detail:-a newer version}" ;;
+  unrecorded) line="❔ ${env_name} deploy outcome not recorded ${ts}" ;;
 esac
 latest=""
 if [ "$kind" = ok ] && [ "$env_name" = prod ]; then latest="--latest"; fi
@@ -89,7 +91,7 @@ landed() {
     if [ "${lines[$i]}" = "$pend" ]; then pends=$((pends + 1)); fi
   done
   [ "$seen" -eq 1 ] || return 1
-  case "$kind" in ok|failed|superseded) [ "$pends" -eq 0 ] || return 1 ;; esac
+  case "$kind" in ok|failed|superseded|unrecorded) [ "$pends" -eq 0 ] || return 1 ;; esac
   return 0
 }
 
@@ -105,7 +107,7 @@ else
     load_block "$T/raw.md"
     replace=-1
     case "$kind" in
-      pending|ok|failed|superseded)
+      pending|ok|failed|superseded|unrecorded)
         for ((i = 0; i < end; i++)); do
           if [ "${lines[$i]}" = "$pend" ]; then replace=$i; break; fi
         done ;;
@@ -155,7 +157,7 @@ if [ "$kind" = pending ]; then
 else
   case "$kind" in
     ok) state=success ;; failed) state=failure ;; superseded) state=inactive ;;
-    *) exit 0 ;;   # left: no Deployment change
+    *) exit 0 ;;   # left, unrecorded: no Deployment change
   esac
   id="$dep_id"
   if [ -z "$id" ]; then dep_warn "no --deployment-id, status not set"; exit 0; fi
