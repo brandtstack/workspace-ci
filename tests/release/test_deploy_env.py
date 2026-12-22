@@ -435,10 +435,29 @@ def rows(port):
         r["rc"] == 1 and app_writes() == ([OLDV], [OLDV]) and last(r) == "stage=health" and "re-reading" in r["out"], r["out"])
     r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "running:unhealthy"}},
                extra=["--previous", OLDV], cancel_after_app_gets=1, env={"HEALTH_INTERVAL": "30", "HEALTH_TIMEOUT": "600"})
-    add("restore: a cancel while waiting in the health retry exits 1 at once, stage=health last, cancelled line, restore runs",
+    add("restore: a cancel while waiting in the health retry with the app running exits 1 at once, stage=health last, cancelled line, nothing put back",
         r["rc"] == 1 and last(r) == "stage=health" and "(health)" not in lines(r)[0] and "cancelled" in lines(r)[0]
-        and app_writes() == ([OLDV], [OLDV]) and "cancelled while in stage health" in r["out"] and "re-reading in 30s" in r["out"],
-        str(r["rc"]) + r["out"] + body(r))
+        and len(tr.Stub.patches) == 2 and "leaving the app's tag and APP_VERSION on " + VER in r["out"]
+        and "cancelled while in stage health" in r["out"] and "re-reading in 30s" in r["out"],
+        str(r["rc"]) + json.dumps(tr.Stub.patches) + r["out"] + body(r))
+    r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": "exited"}},
+               extra=["--previous", OLDV], cancel_after_app_gets=1, env={"HEALTH_INTERVAL": "30", "HEALTH_TIMEOUT": "600"})
+    add("restore: a cancel in the health retry with the app not running still restores",
+        r["rc"] == 1 and last(r) == "stage=health" and app_writes() == ([OLDV], [OLDV]), str(r["rc"]) + json.dumps(tr.Stub.patches) + r["out"])
+    # The swap has happened: the container that runs is this version, so the record must keep naming it.
+    for st in ("running:unhealthy", "running (unhealthy)", "running"):
+        r = deploy(port, releases=pend, script={"deployments": [(200, "finished")], "app_override": {"status": st}}, extra=["--previous", OLDV],
+                   env={"HEALTH_TIMEOUT": "3", "HEALTH_INTERVAL": "0.5"})
+        want_rc = 0 if st == "running" else 1
+        add("restore: finished and status %r: nothing is put back (2 forward PATCHes only)%s" % (st, "" if want_rc == 0 else ", exit 1, stage=health, ❌ line, says so once"),
+            r["rc"] == want_rc and len(tr.Stub.patches) == 2 and "restored" not in r["out"]
+            and (want_rc == 0 or (last(r) == "stage=health" and "(health)" in lines(r)[0]
+                                  and r["out"].count("leaving the app's tag and APP_VERSION on " + VER) == 1)),
+            str(r["rc"]) + json.dumps(tr.Stub.patches) + r["out"] + body(r))
+    r = deploy(port, releases=pend, script={"deployments": [(200, "in_progress"), (200, "failed")], "app_override": {"status": "running:healthy"}},
+               extra=["--previous", OLDV])
+    add("restore: a FAILED deployment with the app running (the old container) still restores",
+        r["rc"] == 1 and app_writes() == ([OLDV], [OLDV]) and last(r) == "stage=deploying", json.dumps(tr.Stub.patches) + r["out"])
     r = deploy(port, releases=pend, script=fdep)
     add("restore: no --previous, nothing is written back and no extra read",
         r["rc"] == 1 and len(tr.Stub.patches) == 2 and last(r) == "stage=deploying" and "restored" not in r["out"], json.dumps(tr.Stub.patches) + r["out"])

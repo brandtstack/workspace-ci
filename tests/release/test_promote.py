@@ -103,7 +103,9 @@ class Scenario:
         self.env = {"PATH": bindir + os.pathsep + os.environ["PATH"], "HOME": b, "ARGV_LOG": self.argv_log, "FAKE_GH_STATE": self.state,
                     "RUNNER_TEMP": self.rt, "GITHUB_WORKSPACE": self.repo, "GITHUB_REPOSITORY": "owner/repo", "GH_REPO": "owner/repo",
                     "GH_TOKEN": FX["GH_TOKEN"], "BEARER": FX["BEARER"], "CFID": FX["CFID"], "CFSEC": FX["CFSEC"],
-                    "COOLIFY_API": "http://127.0.0.1:%d/api/v1" % port, "POLL_INTERVAL": "0", "POLL_TIMEOUT": "5", "RECORD_RETRY_SLEEP": "0"}
+                    "COOLIFY_API": "http://127.0.0.1:%d/api/v1" % port, "POLL_INTERVAL": "0", "POLL_TIMEOUT": "5", "RECORD_RETRY_SLEEP": "0",
+                    # short re-reads: the default (90 s) would sit out every unhealthy row
+                    "HEALTH_INTERVAL": "0.2", "HEALTH_TIMEOUT": "2"}
 
     def close(self):
         shutil.rmtree(self.base)
