@@ -428,8 +428,8 @@ jobs:
 Every guard runs before any Coolify call: the repository must have `environments`, the version must be a tag with a
 Release, and the environment must be in `build.yml`. A deploy then syncs the app's port and health check from the
 contract, deploys, waits for Coolify to report the deployment finished and the app running and healthy (Coolify's app
-status can lag a container swap by a few seconds, so the status is re-read for up to `HEALTH_TIMEOUT`, 30 s by default,
-every `HEALTH_INTERVAL`, 3 s, before an unhealthy one fails the deploy), and writes to
+status can lag a container swap by a few seconds, so the status is re-read for up to `HEALTH_TIMEOUT`, 90 s by default,
+every `HEALTH_INTERVAL`, 3 s, before an unhealthy one fails the deploy; the first conclusive read ends the wait), and writes to
 the Release of that version. The lines, oldest first, above the generated notes:
 
 - `⏳ prod deploying` while it runs, then in its place `✅ prod <time>`, or `❌ prod deploy failed <time> (<stage>)`
