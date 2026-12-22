@@ -297,6 +297,10 @@ def rows():
     add("confirm after a failed Deploy: no Release is created with the ❔ line, not Latest",
         r["rc"] == 0 and re.match("❔ prod deploy outcome not recorded " + ts + "\n", after(r)) and len(creates(r)) == 1
         and "--latest=false" in creates(r)[0] and not latest(r) and not edits(r), json.dumps(r["calls"]) + after(r) + r["out"])
+    r = confirm("", pending, fail=["edit"])
+    add("confirm after a failed Deploy: the ❔ write failing only warns, exit 0",
+        r["rc"] == 0 and "::warning::could not write the 'outcome not recorded' line on Release %s" % VER in r["out"]
+        and r["rel"][VER]["body"] == pending and not latest(r), r["out"])
     r = confirm("", notes)
     add("confirm after a failed Deploy: a Release with only generated notes gets the ❔ line above them",
         r["rc"] == 0 and re.fullmatch("❔ prod deploy outcome not recorded " + ts + "\n" + re.escape(notes), after(r))

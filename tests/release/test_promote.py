@@ -548,7 +548,7 @@ def rows(port):
         s = Scenario(port, script=script)
         try:
             r = s.run("deploy", "Sync Coolify from build.yml", {"UUID": uuid, "FAMILY": fam, "TOOLCHAIN": tool, "ENV_NAME": "prod", "VERSION": VER, **(env or {})})
-            return dict(r, patches=list(tr.Stub.patches))
+            return dict(r, patches=list(tr.Stub.patches))   # r["left"]: RUNNER_TEMP after the step (ws-ci was there before)
         finally:
             s.close()
 
@@ -558,6 +558,12 @@ def rows(port):
                  "health_check_path": "/healthz", "health_check_return_code": 200, "health_check_interval": 5,
                  "health_check_timeout": 5, "health_check_retries": 10, "health_check_start_period": 5}
     add("sync: next/spa/custom-node write the http check on 127.0.0.1:80/healthz", r["rc"] == 0 and r["patches"] == [want_node], r["out"] + json.dumps(r["patches"]))
+    sent = r["argv"].split("\0")
+    add("sync: the bearer and the Access pair go on the PATCH and the read-back",
+        r["reqs"] and all(sent.count(h) == len(r["reqs"]) == 2 for h in (
+            "Authorization: Bearer " + FX["BEARER"], "CF-Access-Client-Id: " + FX["CFID"], "CF-Access-Client-Secret: " + FX["CFSEC"]))
+        and not any(FX[k] in r["out"] for k in ("BEARER", "CFID", "CFSEC")), r["out"])
+    add("sync: no response file is left after a good sync", r["rc"] == 0 and r["left"] == ["ws-ci"], str(r["left"]))
     r = sync("go", "go")
     add("sync: go writes port 80 and the Coolify check off", r["rc"] == 0 and r["patches"] == [{"ports_exposes": "80", "health_check_enabled": False}], r["out"] + json.dumps(r["patches"]))
     r = sync("custom", "go")
@@ -566,6 +572,7 @@ def rows(port):
     add("sync: custom without a toolchain is refused before any call", r["rc"] == 1 and r["reqs"] == [], r["out"])
     r = sync("spa", "node", script={"drop": ["health_check_path"]})
     add("sync: a field Coolify did not store fails the step", r["rc"] == 1 and "health_check_path" in r["out"] and "did not store" in r["out"], r["out"])
+    add("sync: no response file is left after a failed read-back", r["left"] == ["ws-ci"], str(r["left"]))
     r = sync("spa", "node", script={"patch_code": 403, "fail_body": b'{"message":"nope"}'})
     add("sync: a refused PATCH fails with the code, and nothing more is called", r["rc"] == 1 and "403" in r["out"] and [m for m, _ in r["reqs"]] == ["PATCH"], r["out"])
     r = sync("spa", "node", uuid="../x")

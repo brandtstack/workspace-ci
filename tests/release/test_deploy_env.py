@@ -502,6 +502,16 @@ def rows(port):
     add("no-body-leak: a successful run leaks nothing from the Coolify bodies", planted not in blob, "planted value found")
     r = deploy(port, releases=pend, script={"deployments": [(200, "failed")]})
     add("no response file outlives a run (failure path)", not r["left"], str(r["left"]))
+    r = deploy(port, releases=pend, script=ok_script)
+    add("no response file outlives a run (success path)", r["rc"] == 0 and not r["left"], str(r["left"]) + r["out"])
+    sent = r["argv"].split("\0")
+    add("credentials: the bearer and the Access pair go on every Coolify call, and none of the three reaches the output",
+        r["rc"] == 0 and r["reqs"] and all(sent.count(h) == len(r["reqs"]) for h in (
+            "Authorization: Bearer " + FX["BEARER"], "CF-Access-Client-Id: " + FX["CFID"], "CF-Access-Client-Secret: " + FX["CFSEC"]))
+        and not any(FX[k] in r["out"] for k in ("BEARER", "CFID", "CFSEC")), r["out"])
+    r = deploy(port, releases=pend, script={"deployments": [(200, "failed")]}, fail=["edit", "create"])
+    add("gh-fails: every Release write failing still leaves the deployment's outcome in the log (ended: failed)",
+        r["rc"] == 1 and "deployment dep-1 ended: failed" in r["out"] and body(r) == pend[VER]["body"], r["out"] + body(r))
     hostile = "v ##[add-mask]tok %0A::warning::x\n::notice::y"
     clean = lambda out: "##[" not in out and "%0A" not in out and "\n::warning::" not in out and "\n::notice::" not in out
     r = deploy(port, releases=pend, script={"app_tag": hostile})
